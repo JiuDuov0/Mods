@@ -59,19 +59,19 @@ builder.Services.AddAuthentication(options =>
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(s =>
 {
-    s.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+    s.AddSecurityDefinition("bearer", new OpenApiSecurityScheme
     {
-        Description = "请输入 token，格式为 Bearer xxxxxxxx（中间必须有空格）",
+        Description = "请输入 token",
         Name = "Authorization",
         In = ParameterLocation.Header,
         Type = SecuritySchemeType.Http,
         BearerFormat = "JWT",
-        Scheme = "Bearer"
+        Scheme = "bearer"
     });
 
-    s.AddSecurityRequirement(_ => new OpenApiSecurityRequirement
+    s.AddSecurityRequirement(document => new OpenApiSecurityRequirement
     {
-        [new OpenApiSecuritySchemeReference("Bearer")] = []
+        [new OpenApiSecuritySchemeReference("bearer", document)] = []
     });
 
     s.SwaggerDoc("v1", new OpenApiInfo

@@ -24,22 +24,46 @@ namespace Service.Realization
 
         public bool AddFilesAndApprove(FilesEntity filesEntity, ApproveModVersionEntity approveModVersionEntity)
         {
-            var context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
-            var transaction = context.Database.BeginTransaction();
+            using var context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
+            var strategy = context.Database.CreateExecutionStrategy();
+
             try
             {
-                var ModVersionEntity = context.ModVersionEntity.FirstOrDefault(x => x.VersionId == approveModVersionEntity.VersionId);
-                ModVersionEntity.FilesId = filesEntity.FilesId;
-                context.Update(ModVersionEntity);
-                context.AddAsync(filesEntity);
-                context.AddAsync(approveModVersionEntity);
-                context.SaveChanges();
-                transaction.Commit();
+                // 让执行策略在出现可重试异常时重试整个委托（包括事务）
+                strategy.Execute(() =>
+                {
+                    using var transaction = context.Database.BeginTransaction();
+                    try
+                    {
+                        var modVersionEntity = context.ModVersionEntity.FirstOrDefault(x => x.VersionId == approveModVersionEntity.VersionId);
+                        if (modVersionEntity == null)
+                        {
+                            transaction.Rollback();
+                            return;
+                        }
+
+                        modVersionEntity.FilesId = filesEntity.FilesId;
+                        context.Update(modVersionEntity);
+
+                        // 使用同步 Add，确保在 delegate 内统一提交
+                        context.Add(filesEntity);
+                        context.Add(approveModVersionEntity);
+
+                        context.SaveChanges();
+                        transaction.Commit();
+                    }
+                    catch
+                    {
+                        try { transaction.Rollback(); } catch { }
+                        throw;
+                    }
+                });
+
                 return true;
             }
-            catch (Exception)
+            catch
             {
-                transaction.Rollback();
+                // 最终失败返回 false（执行策略已负责重试）
                 return false;
             }
         }

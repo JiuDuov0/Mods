@@ -315,41 +315,59 @@ namespace Service.Realization
 
         public bool AddModAndModVersion(ModEntity modEntity, ModVersionEntity modVersionEntity, List<ModTypeEntity>? list, List<ModDependenceEntity>? ModDependenceEntities)
         {
-            var Context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
-            var transaction = Context.Database.BeginTransaction();
-            var insertlist = new List<ModTypeEntity>();
-            if (list.Count > 0)
-            {
-                var all = _IDbContextServices.CreateContext(ReadOrWriteEnum.Read).TypesEntity.ToList();
-                for (int i = 0; i < list.Count; i++)
-                {
-                    var entity = all.FirstOrDefault(x => x.TypesId == list[i].TypesId);
-                    if (entity != null)
-                    {
-                        insertlist.Add(new ModTypeEntity { ModTypeId = Guid.NewGuid().ToString(), ModId = modEntity.ModId, TypesId = entity.TypesId });
-                    }
-                }
-            }
+            var context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
+            var strategy = context.Database.CreateExecutionStrategy();
+
             try
             {
-                Context.ModEntity.Add(modEntity);
-                Context.ModVersionEntity.Add(modVersionEntity);
-                if (insertlist.Count > 0)
+                return strategy.Execute(() =>
                 {
-                    Context.ModTypeEntity.AddRange(insertlist);
-                }
-                if (ModDependenceEntities != null && ModDependenceEntities.Count > 0)
-                {
-                    Context.ModDependenceEntity.AddRange(ModDependenceEntities);
-                }
-                Context.SaveChanges();
-                transaction.Commit();
-                return true;
+                    using var transaction = context.Database.BeginTransaction();
+                    try
+                    {
+                        // 先在同一 Context 中读取 Types（避免跨 context 导致不一致或事务问题）
+                        var insertlist = new List<ModTypeEntity>();
+                        if (list != null && list.Count > 0)
+                        {
+                            var all = context.TypesEntity.ToList();
+                            for (int i = 0; i < list.Count; i++)
+                            {
+                                var entity = all.FirstOrDefault(x => x.TypesId == list[i].TypesId);
+                                if (entity != null)
+                                {
+                                    insertlist.Add(new ModTypeEntity { ModTypeId = Guid.NewGuid().ToString(), ModId = modEntity.ModId, TypesId = entity.TypesId });
+                                }
+                            }
+                        }
+
+                        context.ModEntity.Add(modEntity);
+                        context.ModVersionEntity.Add(modVersionEntity);
+
+                        if (insertlist.Count > 0)
+                        {
+                            context.ModTypeEntity.AddRange(insertlist);
+                        }
+
+                        if (ModDependenceEntities != null && ModDependenceEntities.Count > 0)
+                        {
+                            context.ModDependenceEntity.AddRange(ModDependenceEntities);
+                        }
+
+                        context.SaveChanges();
+                        transaction.Commit();
+                        return true;
+                    }
+                    catch
+                    {
+                        try { transaction.Rollback(); } catch { /* ignore rollback errors */ }
+                        return false;
+                    }
+                });
             }
-            catch (Exception)
+            finally
             {
-                transaction.Rollback();
-                return false;
+                // 如果 CreateContext 返回需要释放的对象，建议在 CreateContext 内部或外部统一管理生命周期；
+                // 此处不显式 Dispose，以保持与现有代码一致，如果需要请修改 CreateContext 的使用方式以确保 Dispose。
             }
         }
 
@@ -374,26 +392,57 @@ namespace Service.Realization
 
         public bool AddModTypes(JArray array)
         {
-            var Context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
-            var Transaction = Context.Database.BeginTransaction();
+            if (array == null || array.Count == 0)
+                return true;
+
+            using var temp = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
+            var strategy = temp.Database.CreateExecutionStrategy();
+
             try
             {
-                foreach (JObject item in array)
+                strategy.Execute(() =>
                 {
-                    Context.Add(new ModTypeEntity()
+                    using var context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
+                    using var transaction = context.Database.BeginTransaction();
+                    try
                     {
-                        ModTypeId = Guid.NewGuid().ToString(),
-                        ModId = item["ModId"].ToString(),
-                        TypesId = item["TypesId"].ToString()
-                    });
-                }
-                Context.SaveChanges();
-                Transaction.Commit();
+                        foreach (var token in array)
+                        {
+                            if (token is not JObject item)
+                                continue;
+
+                            var modIdToken = item["ModId"];
+                            var typesIdToken = item["TypesId"];
+                            if (modIdToken == null || typesIdToken == null)
+                                continue;
+
+                            var modId = modIdToken.ToString();
+                            var typesId = typesIdToken.ToString();
+                            if (string.IsNullOrWhiteSpace(modId) || string.IsNullOrWhiteSpace(typesId))
+                                continue;
+
+                            context.Add(new ModTypeEntity()
+                            {
+                                ModTypeId = Guid.NewGuid().ToString(),
+                                ModId = modId,
+                                TypesId = typesId
+                            });
+                        }
+
+                        context.SaveChanges();
+                        transaction.Commit();
+                    }
+                    catch
+                    {
+                        try { transaction.Rollback(); } catch { /* ignore rollback errors */ }
+                        throw;
+                    }
+                });
+
                 return true;
             }
-            catch (Exception)
+            catch
             {
-                Transaction.Rollback();
                 return false;
             }
         }
@@ -517,7 +566,7 @@ namespace Service.Realization
 
             try
             {
-                entity = _IRedisManageService.Get<ModEntity>(cacheKey, 1);
+                entity = await _IRedisManageService.GetAsync<ModEntity>(cacheKey, 1);
             }
             catch
             {
@@ -637,7 +686,7 @@ namespace Service.Realization
                 return false;
 
             var modioCacheKey = $"modioDetail:{ModId}";
-            var existed = _IRedisManageService.Get<string>(modioCacheKey, 3);
+            var existed = await _IRedisManageService.GetAsync<string>(modioCacheKey, 3);
             if (!string.IsNullOrWhiteSpace(existed))
             {
                 return false;
@@ -819,69 +868,121 @@ namespace Service.Realization
 
         public bool? UpdateModInfo(ModEntity entity, string UserId)
         {
-            var WriteContext = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
-            var Transaction = WriteContext.Database.BeginTransaction();
-            var mod = WriteContext.ModEntity.FirstOrDefault(x => x.ModId == entity.ModId);
-            var modtypes = WriteContext.ModTypeEntity.Where(x => x.ModId == entity.ModId).ToList();
-            var ModDependencelist = WriteContext.ModDependenceEntity.Where(x => x.ModId == entity.ModId).ToList();
-            var types = WriteContext.TypesEntity.ToList();
-            mod.Description = entity.Description;
-            mod.UpdatedAt = DateTime.Now;
-            mod.VideoUrl = entity.VideoUrl;
-            mod.PicUrl = entity.PicUrl;
-            mod.GameIdmodio = entity.GameIdmodio;
-            mod.ModIdmodio = entity.ModIdmodio;
-            var list = new List<ModTypeEntity>();
-            foreach (var item in entity.ModTypeEntities)
-            {
-                var type = types.FirstOrDefault(x => x.TypesId == item.TypesId);
-                if (type != null)
-                {
-                    list.Add(new ModTypeEntity { ModTypeId = Guid.NewGuid().ToString(), ModId = entity.ModId, TypesId = item.TypesId });
-                }
-            }
+            // 用一个临时 DbContext 获取执行策略实例（随后在 delegate 内创建新的上下文以便重试时重建）
+            using var temp = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
+            var strategy = temp.Database.CreateExecutionStrategy();
+
             try
             {
-                WriteContext.Update(mod);
-                WriteContext.RemoveRange(modtypes);
-                WriteContext.ModTypeEntity.AddRange(list);
-                WriteContext.RemoveRange(ModDependencelist);
-                WriteContext.ModDependenceEntity.AddRange(entity.ModDependenceEntities);
-                WriteContext.SaveChanges();
-                Transaction.Commit();
+                return strategy.Execute(() =>
+                {
+                    using var context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
+                    using var transaction = context.Database.BeginTransaction();
+                    try
+                    {
+                        var mod = context.ModEntity.FirstOrDefault(x => x.ModId == entity.ModId);
+                        if (mod == null)
+                        {
+                            // 找不到返回 null（与原行为一致）
+                            transaction.Rollback();
+                            return (bool?)null;
+                        }
+
+                        var modtypes = context.ModTypeEntity.Where(x => x.ModId == entity.ModId).ToList();
+                        var ModDependencelist = context.ModDependenceEntity.Where(x => x.ModId == entity.ModId).ToList();
+                        var types = context.TypesEntity.ToList();
+
+                        mod.Description = entity.Description;
+                        mod.UpdatedAt = DateTime.Now;
+                        mod.VideoUrl = entity.VideoUrl;
+                        mod.PicUrl = entity.PicUrl;
+                        mod.GameIdmodio = entity.GameIdmodio;
+                        mod.ModIdmodio = entity.ModIdmodio;
+
+                        var list = new List<ModTypeEntity>();
+                        if (entity.ModTypeEntities != null)
+                        {
+                            foreach (var item in entity.ModTypeEntities)
+                            {
+                                var type = types.FirstOrDefault(x => x.TypesId == item.TypesId);
+                                if (type != null)
+                                {
+                                    list.Add(new ModTypeEntity { ModTypeId = Guid.NewGuid().ToString(), ModId = entity.ModId, TypesId = item.TypesId });
+                                }
+                            }
+                        }
+
+                        context.Update(mod);
+                        if (modtypes.Any())
+                            context.RemoveRange(modtypes);
+
+                        if (list.Any())
+                            context.ModTypeEntity.AddRange(list);
+
+                        if (ModDependencelist.Any())
+                            context.RemoveRange(ModDependencelist);
+
+                        if (entity.ModDependenceEntities != null && entity.ModDependenceEntities.Count > 0)
+                            context.ModDependenceEntity.AddRange(entity.ModDependenceEntities);
+
+                        context.SaveChanges();
+                        transaction.Commit();
+                        return (bool?)true;
+                    }
+                    catch
+                    {
+                        try { transaction.Rollback(); } catch { }
+                        // 抛出异常以便执行策略根据需要重试（外层 catch 会转换为 false 返回）
+                        throw;
+                    }
+                });
             }
-            catch (Exception)
+            catch
             {
-                Transaction.Rollback();
+                // 执行策略最终失败
                 return false;
-                //throw;
             }
-            return true;
         }
 
         public bool? DeleteMod(string ModId, string UserId)
         {
-            var WriteContext = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
-            var Transaction = WriteContext.Database.BeginTransaction();
+            using var temp = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
+            var strategy = temp.Database.CreateExecutionStrategy();
+
             try
             {
-                var mod = WriteContext.ModEntity.FirstOrDefault(x => x.ModId == ModId && x.CreatorUserId == UserId);
-                if (mod == null)
+                return strategy.Execute(() =>
                 {
-                    return null;
-                }
-                mod.SoftDeleted = true;
-                //todo 删除文件
-                WriteContext.Update(mod);
-                WriteContext.SaveChanges();
-                Transaction.Commit();
+                    using var context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
+                    using var transaction = context.Database.BeginTransaction();
+                    try
+                    {
+                        var mod = context.ModEntity.FirstOrDefault(x => x.ModId == ModId && x.CreatorUserId == UserId);
+                        if (mod == null)
+                        {
+                            transaction.Rollback();
+                            return (bool?)null;
+                        }
+
+                        mod.SoftDeleted = true;
+                        // todo 删除文件（保持原有注释）
+                        context.Update(mod);
+                        context.SaveChanges();
+                        transaction.Commit();
+                        return (bool?)true;
+                    }
+                    catch
+                    {
+                        try { transaction.Rollback(); } catch { }
+                        throw;
+                    }
+                });
             }
-            catch (Exception)
+            catch
             {
-                Transaction.Rollback();
+                // 执行策略最终失败
                 return false;
             }
-            return true;
         }
 
         public bool AddModPoint(ModPointEntity entity)
