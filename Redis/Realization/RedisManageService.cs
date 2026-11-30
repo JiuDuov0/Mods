@@ -25,9 +25,11 @@ namespace Redis.Realization
         private readonly IConfiguration _configuration;
         private readonly ConfigurationOptions _configurationOptions;
         private readonly EndPoint _redisEndPoint;
+        private readonly object _connectionLock = new();
 
         private ConnectionMultiplexer? _redisConnection;
         private Task<ConnectionMultiplexer>? _connectionTask;
+        private bool _stopped;
 
         public RedisManageService(IConfiguration configuration)
         {
@@ -74,36 +76,28 @@ namespace Redis.Realization
             return GetConnectionAsync().GetAwaiter().GetResult();
         }
 
-        private async Task<ConnectionMultiplexer> GetConnectionAsync()
+        private Task<ConnectionMultiplexer> GetConnectionAsync()
         {
-            var connection = Volatile.Read(ref _redisConnection);
-
-            if (connection != null)
+            TaskCompletionSource<ConnectionMultiplexer> taskSource;
+            lock (_connectionLock)
             {
-                return connection;
-            }
+                ObjectDisposedException.ThrowIf(_stopped, this);
 
-            return await StartConnectionAttemptAsync().ConfigureAwait(false);
-        }
+                if (_redisConnection != null)
+                {
+                    return Task.FromResult(_redisConnection);
+                }
 
-        private Task<ConnectionMultiplexer> StartConnectionAttemptAsync()
-        {
-            var currentTask = Volatile.Read(ref _connectionTask);
+                if (_connectionTask is { IsCompleted: false })
+                {
+                    return _connectionTask;
+                }
 
-            if (currentTask is { IsCompleted: false })
-            {
-                return currentTask;
-            }
-
-            var taskSource = new TaskCompletionSource<ConnectionMultiplexer>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-            if (Interlocked.CompareExchange(ref _connectionTask, taskSource.Task, currentTask) != currentTask)
-            {
-                return StartConnectionAttemptAsync();
+                taskSource = new TaskCompletionSource<ConnectionMultiplexer>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _connectionTask = taskSource.Task;
             }
 
             _ = ConnectAsync(taskSource);
-
             return taskSource.Task;
         }
 
@@ -115,14 +109,18 @@ namespace Redis.Realization
                 {
                     var connection = await ConnectionMultiplexer.ConnectAsync(_configurationOptions).ConfigureAwait(false);
 
-                    var oldConnection = Interlocked.Exchange(ref _redisConnection, connection);
-
-                    if (oldConnection != null && oldConnection != connection)
+                    lock (_connectionLock)
                     {
-                        oldConnection.Dispose();
-                    }
+                        if (_stopped)
+                        {
+                            connection.Dispose();
+                            taskSource.TrySetException(new ObjectDisposedException(nameof(RedisManageService)));
+                            return;
+                        }
 
-                    taskSource.TrySetResult(connection);
+                        _redisConnection = connection;
+                        taskSource.TrySetResult(connection);
+                    }
                     return;
                 }
                 catch (Exception exception)
@@ -449,20 +447,18 @@ namespace Redis.Realization
         public async Task StartAsync(CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-
-            try
-            {
-                await GetConnectionAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                throw;
-            }
+            await GetConnectionAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
         }
 
         public Task StopAsync(CancellationToken cancellationToken)
         {
-            var connection = Interlocked.Exchange(ref _redisConnection, null);
+            ConnectionMultiplexer? connection;
+            lock (_connectionLock)
+            {
+                _stopped = true;
+                connection = _redisConnection;
+                _redisConnection = null;
+            }
 
             connection?.Dispose();
 

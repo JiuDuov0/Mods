@@ -126,7 +126,7 @@ namespace ModsAPI.Controllers
         /// </param>
         /// <returns>ResultEntity(List(ModListViewEntity))</returns>
         [HttpPost(Name = "ModListPage")]
-        public ResultEntity<List<ModListViewEntity>> ModListPage([FromBody] dynamic json)
+        public async Task<ResultEntity<List<ModListViewEntity>>> ModListPage([FromBody] dynamic json)
         {
             string? userId = GetUserId();
             _ = _IAPILogService.WriteLogAsync("ModController/ModListPage", userId ?? "", _IHttpContextAccessor.HttpContext.Connection.RemoteIpAddress?.ToString());
@@ -142,7 +142,7 @@ namespace ModsAPI.Controllers
                 return new ResultEntity<List<ModListViewEntity>> { ResultCode = 400, ResultMsg = "无Take" };
             }
 
-            var list = _IModService.ModListPage(json, userId);
+            var list = await _IModService.ModListPageAsync((object)json, userId, HttpContext.RequestAborted);
             return new ResultEntity<List<ModListViewEntity>> { ResultCode = 200, ResultData = list };
         }
 

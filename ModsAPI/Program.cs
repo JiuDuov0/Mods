@@ -12,6 +12,7 @@ using Newtonsoft.Json.Serialization;
 using System.Text;
 using System.Threading.RateLimiting;
 using Microsoft.OpenApi;
+using StackExchange.Redis;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -31,6 +32,29 @@ builder.Services.AddControllers().AddNewtonsoftJson(options =>
     options.SerializerSettings.ReferenceLoopHandling = ReferenceLoopHandling.Ignore;
 });
 builder.Services.AddHttpClient();
+var redisHost = builder.Configuration["Ip"];
+if (string.IsNullOrWhiteSpace(redisHost))
+{
+    throw new InvalidOperationException("Redis Ip is not configured.");
+}
+if (!int.TryParse(builder.Configuration["Port"], out var redisPort) || redisPort is < 1 or > 65535)
+{
+    throw new InvalidOperationException("Redis Port is invalid.");
+}
+var redisOptions = new ConfigurationOptions
+{
+    Password = builder.Configuration["Password"] ?? string.Empty,
+    ConnectTimeout = int.TryParse(builder.Configuration["Timeout"], out var redisTimeout) ? redisTimeout : 5000,
+    DefaultDatabase = 1,
+    AbortOnConnectFail = false
+};
+redisOptions.EndPoints.Add(redisHost, redisPort);
+builder.Services.AddStackExchangeRedisCache(options =>
+{
+    options.ConfigurationOptions = redisOptions;
+    options.InstanceName = "HybridCache:";
+});
+builder.Services.AddHybridCache();
 builder.Services.AddSingleton<IHttpContextAccessor, HttpContextAccessor>();
 builder.Services.Configure<JwtSettings>(builder.Configuration.GetSection("JwtSettings"));
 builder.Services.AddAuthentication(options =>

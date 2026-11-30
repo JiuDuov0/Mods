@@ -5,6 +5,7 @@ using Entity.File;
 using Entity.Mod;
 using Entity.User;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Hybrid;
 using Microsoft.Extensions.Configuration;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -22,17 +23,20 @@ namespace Service.Realization
     {
         private readonly ICreateDBContextService _IDbContextServices;
         private readonly IRedisManageService _IRedisManageService;
+        private readonly HybridCache _hybridCache;
         private readonly IConfiguration _configuration; // 新增
 
-        public ModService(ICreateDBContextService iDbContextServices, IRedisManageService redisManageService, IConfiguration configuration)
+        public ModService(ICreateDBContextService iDbContextServices, IRedisManageService redisManageService, IConfiguration configuration, HybridCache hybridCache)
         {
             _IDbContextServices = iDbContextServices;
             _IRedisManageService = redisManageService;
             _configuration = configuration;
+            _hybridCache = hybridCache;
         }
 
-        public List<ModListViewEntity> ModListPage(dynamic json, string UserId)
+        public async Task<List<ModListViewEntity>> ModListPageAsync(object input, string? UserId, CancellationToken cancellationToken = default)
         {
+            dynamic json = input;
             // 解析输入（容错 dynamic）
             int skip = SafeToInt(json?.Skip);
             int take = SafeToInt(json?.Take);
@@ -44,32 +48,32 @@ namespace Service.Realization
 
             bool canUseRedis = string.IsNullOrWhiteSpace(search)
                                && types.Count == 0
-                               && (skip + take) <= 1000
+                               && take <= 1000 && skip <= 1000 - take
                                && !string.IsNullOrWhiteSpace(gameId);
 
-            // 尝试读取缓存
-            List<ModListViewEntity>? cachedBase = canUseRedis
-                ? _IRedisManageService.Get<List<ModListViewEntity>>($"ModListPage:{gameId}", 1)
-                : null;
-
-            // 用户订阅缓存（可选）
-            List<UserModSubscribeEntity>? cachedUserSubs = !string.IsNullOrWhiteSpace(UserId)
-                ? _IRedisManageService.Get<List<UserModSubscribeEntity>>($"SetUserModSubscribe:{UserId}", 1)
-                : null;
-
-            if (cachedBase == null && canUseRedis)
+            if (canUseRedis)
             {
-                // 无阻塞预热缓存
-                _ = EnsureModListCacheAsync(gameId);
-            }
-
-            if (cachedBase != null && canUseRedis)
-            {
+                var cachedBase = await _hybridCache.GetOrCreateAsync(
+                    $"ModListPage:v1:{gameId}",
+                    token => BuildModListCacheAsync(gameId, token),
+                    new HybridCacheEntryOptions { Expiration = TimeSpan.FromMinutes(10), LocalCacheExpiration = TimeSpan.FromSeconds(120) },
+                    cancellationToken: cancellationToken);
+                var cachedUserSubs = !string.IsNullOrWhiteSpace(UserId)
+                    ? await _IRedisManageService.GetAsync<List<UserModSubscribeEntity>>($"SetUserModSubscribe:{UserId}", 1)
+                    : null;
+                if (!string.IsNullOrWhiteSpace(UserId) && cachedUserSubs == null)
+                {
+                    var modIds = cachedBase.Skip(skip).Take(take).Select(m => m.ModId).Where(id => id != null).ToList();
+                    await using var ctx = _IDbContextServices.CreateContext(ReadOrWriteEnum.Read);
+                    cachedUserSubs = await ctx.UserModSubscribeEntity
+                        .Where(s => s.UserId == UserId && modIds.Contains(s.ModId))
+                        .ToListAsync(cancellationToken);
+                }
                 return SliceFromRedis(cachedBase, skip, take, UserId, cachedUserSubs);
             }
 
             // 走数据库查询
-            return QueryFromEF(gameId, skip, take, types, search, UserId);
+            return QueryFromEF(gameId, skip, take, types, search, UserId ?? string.Empty);
         }
 
         #region 内部方法
@@ -149,9 +153,21 @@ namespace Service.Realization
             return list;
         }
 
-        private List<ModListViewEntity> SliceFromRedis(List<ModListViewEntity> cached, int skip, int take, string userId, List<UserModSubscribeEntity>? subs)
+        private List<ModListViewEntity> SliceFromRedis(List<ModListViewEntity> cached, int skip, int take, string? userId, List<UserModSubscribeEntity>? subs)
         {
-            var slice = cached.Skip(skip).Take(take).ToList();
+            var slice = cached.Skip(skip).Take(take).Select(m => new ModListViewEntity
+            {
+                ModId = m.ModId,
+                Name = m.Name,
+                PicUrl = m.PicUrl,
+                ModTypeEntities = m.ModTypeEntities,
+                IsMySubscribe = false,
+                AVGPoint = m.AVGPoint,
+                DownloadCount = m.DownloadCount,
+                CreatorUserId = m.CreatorUserId,
+                CreatorNickName = m.CreatorNickName,
+                CreatorHeadPic = m.CreatorHeadPic
+            }).ToList();
             if (string.IsNullOrWhiteSpace(userId) || slice.Count == 0)
                 return slice;
 
@@ -175,14 +191,9 @@ namespace Service.Realization
             return slice;
         }
 
-        private async Task EnsureModListCacheAsync(string gameId)
+        private async ValueTask<List<ModListViewEntity>> BuildModListCacheAsync(string gameId, CancellationToken cancellationToken)
         {
-            if (string.IsNullOrWhiteSpace(gameId)) return;
-            // 双检：避免高并发重复构建
-            if (_IRedisManageService.Get<List<ModListViewEntity>>($"ModListPage:{gameId}", 1) != null)
-                return;
-
-            var ctx = _IDbContextServices.CreateContext(ReadOrWriteEnum.Read);
+            await using var ctx = _IDbContextServices.CreateContext(ReadOrWriteEnum.Read);
 
             var baseQuery = ctx.ModEntity
                 .Where(m => !m.SoftDeleted && m.GameId == gameId)
@@ -210,7 +221,7 @@ namespace Service.Realization
                     }
                 });
 
-            var raw = await baseQuery.ToListAsync();
+            var raw = await baseQuery.ToListAsync(cancellationToken);
             var list = new List<ModListViewEntity>(raw.Count);
             foreach (var m in raw)
             {
@@ -233,7 +244,7 @@ namespace Service.Realization
                 });
             }
 
-            await _IRedisManageService.SetAsync($"ModListPage:{gameId}", list, TimeSpan.FromMinutes(10), 1);
+            return list;
         }
 
         private static List<string> ExtractTypes(dynamic? dyn)

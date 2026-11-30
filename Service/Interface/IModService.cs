@@ -12,7 +12,7 @@ namespace Service.Interface
 {
     public interface IModService
     {
-        public List<ModListViewEntity> ModListPage(dynamic json, string UserId);
+        public Task<List<ModListViewEntity>> ModListPageAsync(object json, string? UserId, CancellationToken cancellationToken = default);
         public Task<List<ModEntity>?> ModListPageSearch(int Skip, int Take, string Search);
         public void ApproveModVersion(string modVersionId, string approverUserId, string status, string comments);
         public Task ApproveModVersionAsync(string modVersionId, string approverUserId, string status, string comments);
