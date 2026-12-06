@@ -21,11 +21,13 @@ namespace EF
     {
         public static readonly ILoggerFactory MyLogFactory = LoggerFactory.Create(build =>
         {
-            build.AddConsole();  // 用于控制台程序的输出
-            build.AddDebug();    // 用于VS调试，输出窗口的输出
+            build.AddConsole();
+            build.AddDebug();
         });
-        private string _strConn;
-        public AllContext(string connectionString)
+        private readonly string _strConn;
+        private readonly bool _enableSqlLogging;
+
+        public AllContext(string connectionString, bool enableSqlLogging = false)
         {
             if (string.IsNullOrWhiteSpace(connectionString))
             {
@@ -35,13 +37,18 @@ namespace EF
             }
 
             _strConn = connectionString;
+            _enableSqlLogging = enableSqlLogging;
         }
+
         protected override void OnConfiguring(
             DbContextOptionsBuilder optionsBuilder)
         {
-            optionsBuilder
-                .UseLoggerFactory(MyLogFactory)
-                .UseSqlServer(_strConn, sqlOptions =>
+            if (_enableSqlLogging)
+            {
+                optionsBuilder.UseLoggerFactory(MyLogFactory);
+            }
+
+            optionsBuilder.UseSqlServer(_strConn, sqlOptions =>
                 {
                     sqlOptions.CommandTimeout(120);
 

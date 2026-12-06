@@ -12,10 +12,12 @@ namespace EF.Realization
     {
         private readonly string[] _Conns;
         private readonly IConfiguration _configuration;
+        private readonly bool _enableSqlLogging;
 
         public CreateDBContextService(IConfiguration configuration)
         {
             _configuration = configuration;
+            _enableSqlLogging = configuration.GetValue<bool>("EfLogging:EnableSqlLogging");
 
             _Conns = (_configuration["ReadConnectionString"] ?? string.Empty)
                 .Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -37,7 +39,7 @@ namespace EF.Realization
                 throw new InvalidOperationException("数据库连接字符串未配置。");
             }
 
-            return new AllContext(strConn);
+            return new AllContext(strConn, _enableSqlLogging);
         }
     }
 }

@@ -35,13 +35,14 @@ namespace ModsAPI.tools
                 var configuration = context.Resolve<IConfiguration>();
 
                 var connectionString = configuration["WriteConnectionString"];
+                var enableSqlLogging = configuration.GetValue<bool>("EfLogging:EnableSqlLogging");
 
                 if (string.IsNullOrWhiteSpace(connectionString))
                 {
                     throw new InvalidOperationException("WriteConnectionString 未配置。");
                 }
 
-                return new AllContext(connectionString);
+                return new AllContext(connectionString, enableSqlLogging);
             })
             .As<AllContext>().InstancePerLifetimeScope();
 
