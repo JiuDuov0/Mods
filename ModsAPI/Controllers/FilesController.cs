@@ -43,6 +43,44 @@ namespace ModsAPI.Controllers
             _IModService = iModService;
         }
 
+        private bool CanDownload(string fileId)
+        {
+            var authenticated = User.Identity?.IsAuthenticated == true;
+            var userId = authenticated ? User.FindFirst("UserId")?.Value : null;
+            var isReviewer = !string.IsNullOrWhiteSpace(userId) && (User.IsInRole("Developer") || User.IsInRole("Auditors"));
+            return _IFilesService.CanDownloadModFile(fileId, userId, isReviewer);
+        }
+
+        private string? GetStoredFilePath(FilesEntity file)
+        {
+            var configuredRoot = _IConfiguration["FilePath"];
+            if (string.IsNullOrWhiteSpace(configuredRoot) || string.IsNullOrWhiteSpace(file.Path)) return null;
+
+            try
+            {
+                var root = Path.GetFullPath(configuredRoot);
+                var fullPath = Path.GetFullPath(file.Path);
+                var relative = Path.GetRelativePath(root, fullPath);
+                if (Path.IsPathRooted(relative) || relative == ".." || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
+                    relative == "." || (OperatingSystem.IsWindows() && relative.Contains(':')))
+                    return null;
+
+                // 不跟随目录或文件重解析点，防止记录路径通过链接逃出存储目录。
+                if ((System.IO.File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) return null;
+                var current = root;
+                foreach (var part in relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+                {
+                    current = Path.Combine(current, part);
+                    if ((System.IO.File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return null;
+                }
+                return System.IO.File.Exists(fullPath) ? fullPath : null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                return null;
+            }
+        }
+
         /// <summary>
         /// 上传Mod文件并提交审核
         /// </summary>
@@ -63,6 +101,8 @@ namespace ModsAPI.Controllers
                 return new ResultEntity<string> { ResultCode = 400, ResultMsg = "VersionId错误" };
             if (_IModService.IsLoginUserMods(VersionId, UserId))
                 return new ResultEntity<string> { ResultCode = 400, ResultMsg = "非本人Mod" };
+            if (file == null || file.Length == 0)
+                return new ResultEntity<string> { ResultCode = 400, ResultMsg = "文件不能为空" };
 
             var guid = Guid.NewGuid().ToString();
             var filetype = Path.GetExtension(file.FileName);
@@ -80,13 +120,6 @@ namespace ModsAPI.Controllers
                 approveModVersionEntity.ApprovedAt = DateTime.Now;
                 approveModVersionEntity.Status = "20";
             }
-            if (file.ContentType == "application/json" || file.ContentType == "text/plain")
-            {
-                approveModVersionEntity.UserId = "0";
-                approveModVersionEntity.Comments = "json文件无需审批";
-                approveModVersionEntity.ApprovedAt = DateTime.Now;
-                approveModVersionEntity.Status = "20";
-            }
 
             var entity = new FilesEntity
             {
@@ -101,10 +134,6 @@ namespace ModsAPI.Controllers
 
             var result = new ResultEntity<string>();
 
-            if (file == null || file.Length == 0)
-            {
-                result.ResultCode = 400; result.ResultMsg = "文件不能为空"; return result;
-            }
             if (file.Length > 1024 * 1024)
             {
                 if (UserRoleIDs?.Contains("b156c735-fe7b-421a-4764-78867798ef42") == true ||
@@ -132,7 +161,7 @@ namespace ModsAPI.Controllers
             try
             {
                 var filePath = entity.Path;
-                if (filetype is ".json" or ".txt")
+                if (string.Equals(filetype, ".json", StringComparison.OrdinalIgnoreCase) || string.Equals(filetype, ".txt", StringComparison.OrdinalIgnoreCase))
                 {
                     using var reader = new StreamReader(file.OpenReadStream());
                     var content = await reader.ReadToEndAsync();
@@ -161,6 +190,11 @@ namespace ModsAPI.Controllers
                     {
                         result.ResultCode = 400; result.ResultMsg = "JSON格式错误: " + ex.Message; return result;
                     }
+
+                    approveModVersionEntity.UserId = "0";
+                    approveModVersionEntity.Comments = "json文件无需审批";
+                    approveModVersionEntity.ApprovedAt = DateTime.Now;
+                    approveModVersionEntity.Status = "20";
                 }
                 else
                 {
@@ -202,8 +236,7 @@ namespace ModsAPI.Controllers
         [Authorize]
         public async Task<IActionResult> DownloadFile([FromBody] dynamic json)
         {
-            var token = Request.Headers["Authorization"].FirstOrDefault()?.Replace("Bearer ", "");
-            var userId = _JwtHelper.GetTokenStr(token, "UserId");
+            var userId = User.FindFirst("UserId")?.Value;
 
             json = JsonConvert.DeserializeObject(Convert.ToString(json));
             string fileId = json.FileId;
@@ -215,15 +248,16 @@ namespace ModsAPI.Controllers
 
             if (_IFilesService.CheckMod(fileId) == null)
                 return Ok(new ResultEntity<string> { ResultCode = 400, ResultMsg = "作者已删除" });
+            if (!CanDownload(fileId))
+                return StatusCode(StatusCodes.Status403Forbidden, new ResultEntity<string> { ResultCode = 403, ResultMsg = "无权下载未审批版本" });
 
             var fileMeta = _IFilesService.GetFilesEntityById(fileId);
             if (fileMeta == null)
                 return NotFound(new ResultEntity<string> { ResultCode = 404, ResultMsg = "文件元数据不存在" });
 
-            var fullPath = Path.Combine(_IConfiguration["FilePath"], fileId + fileMeta.FilesType);
-            if (!System.IO.File.Exists(fullPath))
+            var fullPath = GetStoredFilePath(fileMeta);
+            if (fullPath == null)
                 return NotFound(new ResultEntity<string> { ResultCode = 404, ResultMsg = "文件未找到" });
-
             var fileInfo = new FileInfo(fullPath);
             var etag = $"{fileInfo.Length:x}-{fileInfo.LastWriteTimeUtc.Ticks:x}";
 
@@ -271,7 +305,8 @@ namespace ModsAPI.Controllers
             if (!noCount)
                 _IFilesService.AddModDownLoadCount(fileId);
 
-            var contentType = (fileMeta.FilesType ?? "").ToLowerInvariant().TrimStart('.') switch
+            var extension = Path.GetExtension(fullPath);
+            var contentType = extension.ToLowerInvariant().TrimStart('.') switch
             {
                 "zip" => "application/zip",
                 "json" => "application/json",
@@ -282,7 +317,7 @@ namespace ModsAPI.Controllers
                 _ => "application/octet-stream"
             };
 
-            var pureName = $"{fileId}{fileMeta.FilesType}";
+            var pureName = $"{fileId}{extension}";
             var safeName = Regex.Replace(pureName, @"[^\x20-\x7E]", "_");
 
             // 设置响应头（部分由 PhysicalFileResult 处理 Range）
@@ -320,25 +355,19 @@ namespace ModsAPI.Controllers
             if (string.IsNullOrWhiteSpace(fileId)) return Ok(new ResultEntity<string> { ResultCode = 400, ResultMsg = "无FileId" });
             if (_IFilesService.CheckMod(fileId) == null)
                 return Ok(new ResultEntity<string> { ResultCode = 400, ResultMsg = "作者已删除" });
+            if (!CanDownload(fileId))
+                return StatusCode(StatusCodes.Status403Forbidden, new ResultEntity<string> { ResultCode = 403, ResultMsg = "无权下载未审批版本" });
 
             var fileMeta = _IFilesService.GetFilesEntityById(fileId);
             if (fileMeta == null)
                 return NotFound(new ResultEntity<string> { ResultCode = 404, ResultMsg = "文件元数据不存在" });
 
-            var fullPath = Path.Combine(_IConfiguration["FilePath"], fileId + fileMeta.FilesType);
-            if (!System.IO.File.Exists(fullPath))
+            var fullPath = GetStoredFilePath(fileMeta);
+            if (fullPath == null)
                 return NotFound(new ResultEntity<string> { ResultCode = 404, ResultMsg = "文件未找到" });
 
             var fileInfo = new FileInfo(fullPath);
             var etag = $"{fileInfo.Length:x}-{fileInfo.LastWriteTimeUtc.Ticks:x}";
-
-            // If-None-Match 缓存检测
-            var inm = Request.Headers["If-None-Match"].ToString();
-            if (!string.IsNullOrWhiteSpace(inm) && inm.Replace("\"", "") == etag)
-            {
-                Response.Headers[HeaderNames.ETag] = $"\"{etag}\"";
-                return StatusCode(StatusCodes.Status304NotModified);
-            }
 
             // 客户端 IP（用于日志）
             var xff = Request.Headers["X-Forwarded-For"].FirstOrDefault();
@@ -407,6 +436,13 @@ namespace ModsAPI.Controllers
                 });
             }
 
+            var inm = Request.Headers["If-None-Match"].ToString();
+            if (!string.IsNullOrWhiteSpace(inm) && inm.Replace("\"", "") == etag)
+            {
+                Response.Headers[HeaderNames.ETag] = $"\"{etag}\"";
+                return StatusCode(StatusCodes.Status304NotModified);
+            }
+
             // 优化日志：仅在非分片或分片且为首片 (start == 0) 时写一次日志
             long start = 0;
             long end = fileInfo.Length - 1;
@@ -427,7 +463,7 @@ namespace ModsAPI.Controllers
             {
                 try
                 {
-                    var callerUserId = _JwtHelper.GetTokenStr(Request.Headers["Authorization"].FirstOrDefault()?.Replace("Bearer ", ""), "UserId");
+                    var callerUserId = User.Identity?.IsAuthenticated == true ? User.FindFirst("UserId")?.Value : null;
                     if (useMintcatMessage)
                         await _IAPILogService.WriteLogAsync("Mintcat Download", callerUserId, clientIp);
                     else
@@ -442,7 +478,8 @@ namespace ModsAPI.Controllers
             if (!noCount)
                 _IFilesService.AddModDownLoadCount(fileId);
 
-            var contentType = (fileMeta.FilesType ?? "").ToLowerInvariant().TrimStart('.') switch
+            var extension = Path.GetExtension(fullPath);
+            var contentType = extension.ToLowerInvariant().TrimStart('.') switch
             {
                 "zip" => "application/zip",
                 "json" => "application/json",
@@ -453,7 +490,7 @@ namespace ModsAPI.Controllers
                 _ => "application/octet-stream"
             };
 
-            var pureName = $"{fileId}{fileMeta.FilesType}";
+            var pureName = $"{fileId}{extension}";
             var safeName = Regex.Replace(pureName, @"[^\x20-\x7E]", "_");
 
             Response.Headers[HeaderNames.AcceptRanges] = "bytes";

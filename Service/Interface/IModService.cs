@@ -19,7 +19,7 @@ namespace Service.Interface
         public bool AddModAndModVersion(ModEntity modEntity, ModVersionEntity modVersionEntity, List<ModTypeEntity>? list, List<ModDependenceEntity>? ModDependenceEntities);
         public bool AddModVersion(ModVersionEntity modVersionEntity);
         public ModVersionEntity GetByModVersionId(string modVersionId);
-        public bool AddModTypes(JArray array);
+        public bool AddModTypes(JArray array, string UserId);
         public List<ApproveModVersionEntity> GetApproveModVersionPageList(int Skip, int Take, string Search);
         public bool IsLoginUserMods(List<string> list, string UserId);
         public bool IsLoginUserMods(string VersionId, string UserId);
@@ -30,9 +30,9 @@ namespace Service.Interface
         public bool? UpdateModInfo(ModEntity entity, string UserId);
         public bool? DeleteMod(string ModId, string UserId);
         public bool AddModPoint(ModPointEntity entity);
-        public ModPointEntity UpdateModPointEntity(ModPointEntity entity);
+        public ModPointEntity? UpdateModPointEntity(ModPointEntity entity, string UserId);
         public bool DeleteModPoint(string ModId, string UserId);
-        public bool DeleteModPoint(string ModPointId);
+        public bool DeleteModPointById(string ModPointId, string UserId);
         public ModPointEntity? GetModPointEntity(string ModId, string UserId);
 
         public List<ModVersionEntity> GetVersionsByModIds(List<string> modIds, DateTime? since);

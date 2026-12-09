@@ -270,22 +270,37 @@ namespace ModsAPI.Controllers
         }
 
         /// <summary>
-        /// 更新用户信息
+        /// 更新当前用户的信息
         /// </summary>
-        /// <param name="json"></param>
+        /// <param name="json">UserId 必须与当前登录用户一致</param>
         /// <returns></returns>
         [HttpPost(Name = "UpdateUserInfo")]
         public async Task<ResultEntity<bool>> UpdateUserInfoAsync([FromBody] dynamic json)
         {
-            #region 记录访问
-            var token = Request.Headers["Authorization"].FirstOrDefault()?.Replace("Bearer ", "");
-            var UserId = _JwtHelper.GetTokenStr(token, "UserId");
-            await _IAPILogService.WriteLogAsync($"{GetType().Name}/UpdateUserInfo", UserId, _IHttpContextAccessor.HttpContext.Connection.RemoteIpAddress.ToString());
+            var userId = User.FindFirst("UserId")?.Value;
+            if (string.IsNullOrWhiteSpace(userId))
+            {
+                Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return new ResultEntity<bool>() { ResultCode = 401, ResultData = false, ResultMsg = "用户身份无效" };
+            }
+
+            await _IAPILogService.WriteLogAsync($"{GetType().Name}/UpdateUserInfo", userId, _IHttpContextAccessor.HttpContext.Connection.RemoteIpAddress.ToString());
             json = JsonConvert.DeserializeObject(Convert.ToString(json));
-            #endregion
+            string? requestedUserId = (string?)json?.UserId;
+            if (string.IsNullOrWhiteSpace(requestedUserId))
+            {
+                Response.StatusCode = StatusCodes.Status400BadRequest;
+                return new ResultEntity<bool>() { ResultCode = 400, ResultData = false, ResultMsg = "无UserId" };
+            }
+            if (!string.Equals(userId, requestedUserId, StringComparison.Ordinal))
+            {
+                Response.StatusCode = StatusCodes.Status403Forbidden;
+                return new ResultEntity<bool>() { ResultCode = 403, ResultData = false, ResultMsg = "不能修改其他用户的信息" };
+            }
+
             var entity = new UserEntity()
             {
-                UserId = (string)json.UserId,
+                UserId = userId,
                 NickName = (string)json.NickName,
                 HeadPic = (string)json.HeadPic,
                 FeedBackMail = (string)json.FeedBackMail

@@ -93,5 +93,14 @@ namespace Service.Realization
             var Context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Read);
             return Context.ModEntity.Include(x => x.ModVersionEntities).Where(x => x.ModVersionEntities.Any(y => y.FilesId == FileId)).FirstOrDefault();
         }
+
+        public bool CanDownloadModFile(string fileId, string? userId, bool isReviewer)
+        {
+            using var context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Read);
+            var approved = ((int)ApproveModVersionStatusEnum.Approved).ToString();
+            return context.ModVersionEntity.Any(v => v.FilesId == fileId && v.Mod != null && !v.Mod.SoftDeleted &&
+                (v.ApproveModVersionEntity != null && v.ApproveModVersionEntity.Status == approved ||
+                 isReviewer || (!string.IsNullOrEmpty(userId) && v.Mod.CreatorUserId == userId)));
+        }
     }
 }

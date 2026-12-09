@@ -1,4 +1,4 @@
-﻿using EF;
+using EF;
 using EF.Interface;
 using Entity.Approve;
 using Entity.Mod;
@@ -106,29 +106,34 @@ namespace Service.Realization
             return entity;
         }
 
+        private static void LoadRoles(AllContext context, UserEntity user)
+        {
+            user.UserRoleID = context.UserRoleEntity.Where(x => x.UserId == user.UserId).Select(x => x.RoleId).ToList();
+            if (user.UserRoleID.Count == 0)
+            {
+                user.UserRoleID = new List<string> { "4f58518b-5f9c-7cfe-ab48-9abc5d9ccc03" };
+            }
+        }
+
+        public UserEntity? GetAuthenticationUser(string userId)
+        {
+            using var context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
+            var user = context.UserEntity.AsNoTracking().FirstOrDefault(x => x.UserId == userId);
+            if (user != null) LoadRoles(context, user);
+            return user;
+        }
+
+        public string GetCanonicalLoginAccount(string account)
+        {
+            using var context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
+            return context.UserEntity.AsNoTracking().Where(x => x.Mail == account).Select(x => x.Mail).FirstOrDefault() ?? account;
+        }
+
         public UserEntity Login(string Account, string Password)
         {
-            var context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Read);
-            var user = context.UserEntity.FirstOrDefault(x => x.Mail == Account && x.Password == Password);
-            //角色
-            if (user != null && user.UserId != null)
-            {
-                var roleids = context.UserRoleEntity.Where(x => x.UserId == user.UserId).ToList();
-                if (roleids == null || roleids.Count == 0)
-                {
-                    //不储存普通用户的角色
-                    user.UserRoleID = new List<string>() { "4f58518b-5f9c-7cfe-ab48-9abc5d9ccc03" };
-                }
-                else
-                {
-                    var list = new List<string>();
-                    foreach (var item in roleids)
-                    {
-                        list.Add(item.RoleId);
-                    }
-                    user.UserRoleID = list;
-                }
-            }
+            using var context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
+            var user = context.UserEntity.AsNoTracking().FirstOrDefault(x => x.Mail == Account && x.Password == Password);
+            if (user != null) LoadRoles(context, user);
             return user;
         }
 
@@ -231,8 +236,8 @@ namespace Service.Realization
             if (!string.IsNullOrEmpty(entity.Password) && entity.Password != updateentity.Password)
             {
                 updateentity.Password = entity.Password;
+                updateentity.SecurityStamp = Guid.NewGuid().ToString("N");
             }
-            Context.UserEntity.Update(updateentity);
             return await Context.SaveChangesAsync() > 0;
         }
 
@@ -243,7 +248,7 @@ namespace Service.Realization
             if (entity != null)
             {
                 entity.Password = password;
-                Context.UserEntity.Update(entity);
+                entity.SecurityStamp = Guid.NewGuid().ToString("N");
                 return Task.FromResult(Context.SaveChanges() > 0);
             }
             else

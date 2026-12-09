@@ -1,10 +1,13 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 
 namespace Redis.Interface
 {
     public interface IRedisManageService
     {
+        long Evaluate(string script, string[] keys, string[] values, int DB = 0);
+        Task<long> EvaluateAsync(string script, string[] keys, string[] values, int DB = 0);
+
         /// <summary>
         /// 设置一个键值对
         /// </summary>

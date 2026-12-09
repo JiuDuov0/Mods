@@ -85,8 +85,6 @@
 </template>
 
 <script>
-import router from '../router/index.js';
-
 export default {
     name: 'AddNewVersion',
     data() {
@@ -94,7 +92,7 @@ export default {
     },
     mounted() {
         this.observeSections();
-        this.handleMintcatRequest();
+        this.download();
         document.body.classList.remove('dark-theme');
         setTimeout(() => {
             document.body.style.backgroundImage = 'none';
@@ -102,28 +100,11 @@ export default {
     },
     methods: {
         download() {
-            const fileUrl = new URL('../assets/mintcat.zip', import.meta.url).href;
+            const fileUrl = `${import.meta.env.BASE_URL}assets/mintcat.zip`;
             const link = document.createElement('a');
             link.href = fileUrl; // 设置文件路径
             link.download = 'mintcat.zip'; // 设置下载文件名
             link.click(); // 触发下载
-        },
-        async handleMintcatRequest() {
-            try {
-                // 发送 POST 请求到 /Login/Mintcat
-                const response = await this.$axios({
-                    url: `${import.meta.env.VITE_API_BASE_URL}/Login/Mintcat`,
-                    method: 'POST',
-                    responseType: 'json',
-                    headers: {
-                        'Content-Type': 'application/json'
-                    }
-                });
-                this.download(); // 请求成功后触发下载
-            } catch (error) {
-                console.error('请求失败:', error);
-                ElMessage.error('请求失败，请稍后重试');
-            }
         },
         scrollToSection(sectionId) {
             const section = document.getElementById(sectionId);

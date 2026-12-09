@@ -66,6 +66,16 @@ builder.Services.AddAuthentication(options =>
     var jwtSettings = builder.Configuration.GetSection("JwtSettings").Get<JwtSettings>();
     byte[] keyBytes = Encoding.UTF8.GetBytes(jwtSettings.SecrentKey);
     var secKey = new SymmetricSecurityKey(keyBytes);
+    opt.Events = new JwtBearerEvents
+    {
+        OnTokenValidated = context =>
+        {
+            var helper = context.HttpContext.RequestServices.GetRequiredService<JwtHelper>();
+            if (!helper.ValidateSession(context.Principal?.FindFirst("UserId")?.Value, context.Principal?.FindFirst("SecurityStamp")?.Value))
+                context.Fail("Invalid session");
+            return Task.CompletedTask;
+        }
+    };
     opt.TokenValidationParameters = new()
     {
         ValidateIssuer = true, //验证颁发者
@@ -109,13 +119,19 @@ builder.Services.AddSwaggerGen(s =>
     s.IncludeXmlComments(path, true);
     s.OrderActionsBy(o => o.RelativePath);
 });
-builder.Services.AddRateLimiter(_ => _
+builder.Services.AddRateLimiter(rateOptions =>
+{
+    rateOptions.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    rateOptions.AddPolicy("PasswordReset", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = 20, Window = TimeSpan.FromMinutes(10), QueueLimit = 0 }))
     .AddConcurrencyLimiter(policyName: "Concurrency", options =>
     {
         options.PermitLimit = Convert.ToInt32(builder.Configuration["PermitLimit"]);//时间窗口内允许的最大请求;
         options.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
         options.QueueLimit = Convert.ToInt32(builder.Configuration["QueueLimit"]);// 队列中允许的最大请求数
-    }));
+    });
+});
 builder.Services.AddSingleton<IHttpContextAccessor, HttpContextAccessor>();
 builder.Services.AddCors(cor =>
 {
@@ -153,6 +169,7 @@ if (app.Environment.IsDevelopment())
     app.UseSwaggerUI(c => c.SwaggerEndpoint("/swagger/v1/swagger.json", "My API v1"));
 }
 
+app.UseRouting();
 app.UseRateLimiter();
 app.UseHttpsRedirection();
 

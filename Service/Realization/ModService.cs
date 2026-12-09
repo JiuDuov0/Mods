@@ -401,61 +401,40 @@ namespace Service.Realization
             return _IDbContextServices.CreateContext(ReadOrWriteEnum.Read).ModVersionEntity.FirstOrDefault(x => x.VersionId == modVersionId);
         }
 
-        public bool AddModTypes(JArray array)
+        public bool AddModTypes(JArray array, string UserId)
         {
-            if (array == null || array.Count == 0)
-                return true;
+            if (array == null || array.Count == 0 || string.IsNullOrWhiteSpace(UserId))
+                return false;
 
             using var temp = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
             var strategy = temp.Database.CreateExecutionStrategy();
 
-            try
+            return strategy.Execute(() =>
             {
-                strategy.Execute(() =>
+                using var context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
+                using var transaction = context.Database.BeginTransaction(System.Data.IsolationLevel.Serializable);
+                var items = new List<ModTypeEntity>();
+                foreach (var token in array)
                 {
-                    using var context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
-                    using var transaction = context.Database.BeginTransaction();
-                    try
-                    {
-                        foreach (var token in array)
-                        {
-                            if (token is not JObject item)
-                                continue;
+                    if (token is not JObject item || item["ModId"]?.Type != JTokenType.String || item["TypesId"]?.Type != JTokenType.String)
+                        return false;
+                    var modId = item["ModId"]!.Value<string>();
+                    var typesId = item["TypesId"]!.Value<string>();
+                    if (string.IsNullOrWhiteSpace(modId) || string.IsNullOrWhiteSpace(typesId))
+                        return false;
+                    items.Add(new ModTypeEntity { ModTypeId = Guid.NewGuid().ToString(), ModId = modId, TypesId = typesId });
+                }
 
-                            var modIdToken = item["ModId"];
-                            var typesIdToken = item["TypesId"];
-                            if (modIdToken == null || typesIdToken == null)
-                                continue;
+                var modIds = items.Select(x => x.ModId).Distinct().ToList();
+                var ownedCount = context.ModEntity.Count(x => modIds.Contains(x.ModId) && x.CreatorUserId == UserId);
+                if (ownedCount != modIds.Count)
+                    return false;
 
-                            var modId = modIdToken.ToString();
-                            var typesId = typesIdToken.ToString();
-                            if (string.IsNullOrWhiteSpace(modId) || string.IsNullOrWhiteSpace(typesId))
-                                continue;
-
-                            context.Add(new ModTypeEntity()
-                            {
-                                ModTypeId = Guid.NewGuid().ToString(),
-                                ModId = modId,
-                                TypesId = typesId
-                            });
-                        }
-
-                        context.SaveChanges();
-                        transaction.Commit();
-                    }
-                    catch
-                    {
-                        try { transaction.Rollback(); } catch { /* ignore rollback errors */ }
-                        throw;
-                    }
-                });
-
+                context.ModTypeEntity.AddRange(items);
+                context.SaveChanges();
+                transaction.Commit();
                 return true;
-            }
-            catch
-            {
-                return false;
-            }
+            });
         }
 
         public List<ApproveModVersionEntity> GetApproveModVersionPageList(int Skip, int Take, string Search)
@@ -470,21 +449,12 @@ namespace Service.Realization
 
         public bool IsLoginUserMods(List<string> list, string UserId)
         {
-            IQueryable<ModEntity> context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Read).ModEntity;
-            foreach (var item in list)
-            {
-                context = context.Where(x => x.ModId == item);
-            }
-            var Mods = context.ToList();
-            List<ModEntity> querylist = Mods.FindAll(x => x.CreatorUserId != UserId).ToList();
-            if (querylist == null || querylist.Count == 0)
-            {
-                return true;
-            }
-            else
-            {
+            if (string.IsNullOrWhiteSpace(UserId) || list == null || list.Count == 0 || list.Any(string.IsNullOrWhiteSpace))
                 return false;
-            }
+
+            var modIds = list.Distinct().ToList();
+            using var context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
+            return context.ModEntity.Count(x => modIds.Contains(x.ModId) && x.CreatorUserId == UserId) == modIds.Count;
         }
 
         public bool IsLoginUserMods(string VersionId, string UserId)
@@ -779,8 +749,8 @@ namespace Service.Realization
                 var fi = new System.IO.FileInfo(fullPath);
                 var fileEntity = new FilesEntity
                 {
-                    FilesId = Guid.NewGuid().ToString(),
-                    FilesType = Path.GetExtension(fullPath)?.TrimStart('.') ?? string.Empty,
+                    FilesId = Path.GetFileNameWithoutExtension(fullPath),
+                    FilesType = Path.GetExtension(fullPath),
                     FilesName = (string)firstData["filename"] ?? Path.GetFileName(fullPath),
                     Path = fullPath,
                     Size = fi.Length.ToString(),
@@ -879,6 +849,9 @@ namespace Service.Realization
 
         public bool? UpdateModInfo(ModEntity entity, string UserId)
         {
+            if (string.IsNullOrWhiteSpace(UserId) || string.IsNullOrWhiteSpace(entity.ModId))
+                return null;
+
             // 用一个临时 DbContext 获取执行策略实例（随后在 delegate 内创建新的上下文以便重试时重建）
             using var temp = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
             var strategy = temp.Database.CreateExecutionStrategy();
@@ -888,10 +861,10 @@ namespace Service.Realization
                 return strategy.Execute(() =>
                 {
                     using var context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
-                    using var transaction = context.Database.BeginTransaction();
+                    using var transaction = context.Database.BeginTransaction(System.Data.IsolationLevel.Serializable);
                     try
                     {
-                        var mod = context.ModEntity.FirstOrDefault(x => x.ModId == entity.ModId);
+                        var mod = context.ModEntity.FirstOrDefault(x => x.ModId == entity.ModId && x.CreatorUserId == UserId);
                         if (mod == null)
                         {
                             // 找不到返回 null（与原行为一致）
@@ -934,7 +907,15 @@ namespace Service.Realization
                             context.RemoveRange(ModDependencelist);
 
                         if (entity.ModDependenceEntities != null && entity.ModDependenceEntities.Count > 0)
-                            context.ModDependenceEntity.AddRange(entity.ModDependenceEntities);
+                        {
+                            context.ModDependenceEntity.AddRange(entity.ModDependenceEntities.Select(item => new ModDependenceEntity
+                            {
+                                ModDependenceId = Guid.NewGuid().ToString(),
+                                ModId = mod.ModId,
+                                DependenceModVersionId = item.DependenceModVersionId,
+                                ModIOURL = item.ModIOURL
+                            }));
+                        }
 
                         context.SaveChanges();
                         transaction.Commit();
@@ -1003,24 +984,19 @@ namespace Service.Realization
             return Context.SaveChanges() > 0;
         }
 
-        public ModPointEntity UpdateModPointEntity(ModPointEntity entity)
+        public ModPointEntity? UpdateModPointEntity(ModPointEntity entity, string UserId)
         {
-            var Context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
-            var old = Context.ModPointEntity.FirstOrDefault(x => x.ModPointId == entity.ModPointId);
-            if (old == null)
-            {
+            if (string.IsNullOrWhiteSpace(UserId) || string.IsNullOrWhiteSpace(entity.ModPointId) || string.IsNullOrWhiteSpace(entity.ModId))
                 return null;
-            }
-            if (old.UserId != entity.UserId)
-            {
+
+            using var context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
+            var affected = context.ModPointEntity
+                .Where(x => x.ModPointId == entity.ModPointId && x.ModId == entity.ModId && x.UserId == UserId)
+                .ExecuteUpdate(setters => setters.SetProperty(x => x.Point, entity.Point));
+            if (affected == 0)
                 return null;
-            }
-            else
-            {
-                old.Point = entity.Point;
-            }
-            Context.ModPointEntity.Update(old);
-            Context.SaveChanges();
+
+            entity.UserId = UserId;
             return entity;
         }
 
@@ -1036,16 +1012,15 @@ namespace Service.Realization
             return Context.SaveChanges() > 0;
         }
 
-        public bool DeleteModPoint(string ModPointId)
+        public bool DeleteModPointById(string ModPointId, string UserId)
         {
-            var Context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
-            var entity = Context.ModPointEntity.FirstOrDefault(x => x.ModPointId == ModPointId);
-            if (entity == null)
-            {
+            if (string.IsNullOrWhiteSpace(ModPointId) || string.IsNullOrWhiteSpace(UserId))
                 return false;
-            }
-            Context.ModPointEntity.Remove(entity);
-            return Context.SaveChanges() > 0;
+
+            using var context = _IDbContextServices.CreateContext(ReadOrWriteEnum.Write);
+            return context.ModPointEntity
+                .Where(x => x.ModPointId == ModPointId && x.UserId == UserId)
+                .ExecuteDelete() > 0;
         }
 
         public ModPointEntity? GetModPointEntity(string ModId, string UserId)
@@ -1074,10 +1049,12 @@ namespace Service.Realization
 
             var ctx = _IDbContextServices.CreateContext(ReadOrWriteEnum.Read);
 
+            var approved = ((int)ApproveModVersionStatusEnum.Approved).ToString();
             IQueryable<ModVersionEntity> q = ctx.ModVersionEntity
                 .Include(v => v.Files)
                 .Include(v => v.Mod)
-                .Where(v => v.ModId != null && modIds.Contains(v.ModId));
+                .Where(v => v.ModId != null && modIds.Contains(v.ModId) && v.Mod != null && !v.Mod.SoftDeleted &&
+                    v.ApproveModVersionEntity != null && v.ApproveModVersionEntity.Status == approved);
 
             if (since.HasValue)
             {

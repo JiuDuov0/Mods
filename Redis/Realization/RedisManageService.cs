@@ -1,4 +1,4 @@
-﻿using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Serialization;
@@ -161,6 +161,17 @@ namespace Redis.Realization
             var connection = await GetConnectionAsync().ConfigureAwait(false);
 
             return connection.GetServer(_redisEndPoint);
+        }
+
+        public long Evaluate(string script, string[] keys, string[] values, int DB = 0)
+        {
+            return (long)GetDatabase(DB).ScriptEvaluate(script, keys.Select(x => (RedisKey)x).ToArray(), values.Select(x => (RedisValue)x).ToArray());
+        }
+
+        public async Task<long> EvaluateAsync(string script, string[] keys, string[] values, int DB = 0)
+        {
+            var database = await GetDatabaseAsync(DB).ConfigureAwait(false);
+            return (long)await database.ScriptEvaluateAsync(script, keys.Select(x => (RedisKey)x).ToArray(), values.Select(x => (RedisValue)x).ToArray()).ConfigureAwait(false);
         }
 
         private static string Serialize(object value)

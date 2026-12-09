@@ -64,7 +64,7 @@ Mod 管理平台，提供游戏与 Mod 列表、版本管理、订阅、评分�
 
 - `Timeout` 为 Redis 连接超时，单位为毫秒；`DB` 是原有 Redis 连接的默认数据库，具体调用也会指定数据库编号。
 - `ReadConnectionString` 供读取使用；未配置时，EF 的读取上下文回退到写入连接。部分 API 日志查询直接使用读取连接，请为这些功能显式配置有效的读取连接字符串。
-- `FilePath` 必须指向应用进程有权限访问的文件目录。
+- `FilePath` 必须指向应用进程有权限访问的文件目录。下载使用文件记录中的实际路径，仅允许该目录内的文件，且不跟随目录或文件链接；历史文件无需重命名或修改数据库。
 - `PermitLimit` 和 `QueueLimit` 分别控制指定接口的并发上限和排队数量。
 - `Smtp` 用于邮件验证码，按需配置 `Server`、`SmtpPort`、`SenderEmail` 和 `SenderPassword`；发送邮件使用 SSL 连接。
 - `ModIo:Token` 用于相关 Mod.io 接口，按需配置。

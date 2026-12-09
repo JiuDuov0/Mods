@@ -1,4 +1,4 @@
-﻿using Entity.Mod;
+using Entity.Mod;
 using Entity.User;
 using System;
 using System.Collections.Generic;
@@ -11,6 +11,8 @@ namespace Service.Interface
     public interface IUserService
     {
         public List<UserEntity> GetPages(dynamic json);
+        public UserEntity? GetAuthenticationUser(string userId);
+        public string GetCanonicalLoginAccount(string account);
         public UserEntity Login(string Account, string Password);
         public UserEntity? Register(UserEntity entity);
         public bool SubscribeToMod(string userId, string modId);

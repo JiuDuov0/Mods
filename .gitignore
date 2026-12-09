@@ -57,3 +57,6 @@
 *.md
 /ModsAPI/wwwroot/Mods-React/Mods/.next
 /ModsAPI/Properties/launchSettings.json
+/.mintcat-check
+/EF/Sql
+/tests

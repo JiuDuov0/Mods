@@ -385,27 +385,35 @@ namespace ModsAPI.Controllers
         [Authorize]
         public ResultEntity<bool> ModAddModType([FromBody] dynamic json)
         {
-            string? userId = GetUserId();
-            _ = _IAPILogService.WriteLogAsync("ModController/ModAddModType", userId ?? "", _IHttpContextAccessor.HttpContext.Connection.RemoteIpAddress?.ToString());
+            string? userId = User.FindFirst("UserId")?.Value;
+            if (string.IsNullOrWhiteSpace(userId))
+            {
+                Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return new ResultEntity<bool> { ResultCode = 401, ResultMsg = "用户身份无效" };
+            }
+            _ = _IAPILogService.WriteLogAsync("ModController/ModAddModType", userId, _IHttpContextAccessor.HttpContext.Connection.RemoteIpAddress?.ToString());
             json = ParseJson(json);
 
-            JArray jArray = json;
-            if (jArray == null || jArray.Count == 0)
+            if (json is not JArray jArray || jArray.Count == 0)
                 return new ResultEntity<bool> { ResultCode = 400, ResultMsg = "不能为空" };
 
             var modIds = new List<string>();
-            foreach (JObject item in jArray)
+            foreach (var token in jArray)
             {
-                var mid = item["ModId"]?.ToString();
-                if (!string.IsNullOrWhiteSpace(mid) && !modIds.Contains(mid))
-                    modIds.Add(mid);
+                if (token is not JObject item || item["ModId"]?.Type != JTokenType.String || item["TypesId"]?.Type != JTokenType.String)
+                    return new ResultEntity<bool> { ResultCode = 400, ResultMsg = "ModId或TypesId无效" };
+                var modId = item["ModId"]!.Value<string>();
+                var typesId = item["TypesId"]!.Value<string>();
+                if (string.IsNullOrWhiteSpace(modId) || string.IsNullOrWhiteSpace(typesId))
+                    return new ResultEntity<bool> { ResultCode = 400, ResultMsg = "ModId或TypesId无效" };
+                modIds.Add(modId);
             }
 
             if (!_IModService.IsLoginUserMods(modIds, userId))
                 return new ResultEntity<bool> { ResultCode = 400, ResultMsg = "含有非本人Mod" };
 
-            var ok = _IModService.AddModTypes(jArray);
-            return new ResultEntity<bool> { ResultCode = 200, ResultData = ok };
+            var ok = _IModService.AddModTypes(jArray, userId);
+            return new ResultEntity<bool> { ResultCode = ok ? 200 : 400, ResultData = ok, ResultMsg = ok ? "success" : "添加失败或含有非本人Mod" };
         }
 
         /// <summary>
@@ -481,14 +489,14 @@ namespace ModsAPI.Controllers
         public async Task<ResultEntity<ModEntity>> ModDetail([FromBody] dynamic json)
         {
             string? token = Request.Headers["Authorization"].FirstOrDefault()?.Replace("Bearer ", string.Empty, StringComparison.OrdinalIgnoreCase).Trim();
+            var authenticated = User.Identity?.IsAuthenticated == true;
+            string? userId = authenticated ? User.FindFirst("UserId")?.Value : null;
 
-            string? userId = string.IsNullOrWhiteSpace(token) ? null : GetUserId();
-
-            // 请求包含 Token，但无法解析出 UserId，说明 Token 非法
-            if (!string.IsNullOrWhiteSpace(token) && token != "null" && string.IsNullOrWhiteSpace(userId))
-                throw new UnauthorizedAccessException("Token非法。");
-
-            string? roles = string.IsNullOrWhiteSpace(token) ? null : _JwtHelper.GetTokenStr(token, ClaimTypes.Role);
+            if (!string.IsNullOrWhiteSpace(token) && token != "null" && (!authenticated || string.IsNullOrWhiteSpace(userId)))
+            {
+                Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return new ResultEntity<ModEntity> { ResultCode = 401, ResultMsg = "Token非法。" };
+            }
 
             _ = _IAPILogService.WriteLogAsync("ModController/ModDetail", userId ?? string.Empty, _IHttpContextAccessor.HttpContext.Connection.RemoteIpAddress?.ToString());
 
@@ -498,8 +506,7 @@ namespace ModsAPI.Controllers
                 return new ResultEntity<ModEntity> { ResultCode = 400, ResultMsg = "无ModId" };
 
             var modId = (string)json.ModId;
-            if (!string.IsNullOrWhiteSpace(roles) &&
-                (roles.Contains("Developer") || roles.Contains("Auditors")))
+            if (authenticated && (User.IsInRole("Developer") || User.IsInRole("Auditors")))
             {
                 var full = await _IModService.ModDetailAllModVersion(userId, modId);
                 return new ResultEntity<ModEntity> { ResultCode = 200, ResultData = full };
@@ -568,14 +575,24 @@ namespace ModsAPI.Controllers
         [Authorize]
         public async Task<ResultEntity<bool>> UpdateModInfo([FromBody] dynamic json)
         {
-            string? userId = GetUserId();
+            string? userId = User.FindFirst("UserId")?.Value;
+            if (string.IsNullOrWhiteSpace(userId))
+            {
+                Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return new ResultEntity<bool> { ResultCode = 401, ResultMsg = "用户身份无效" };
+            }
 
             _ = _IAPILogService.WriteLogAsync(
                 "ModController/UpdateModInfo",
-                userId ?? "",
+                userId,
                 _IHttpContextAccessor.HttpContext.Connection.RemoteIpAddress?.ToString());
 
             json = ParseJson(json);
+            string? modId = (string?)json.ModId;
+            if (string.IsNullOrWhiteSpace(modId))
+                return new ResultEntity<bool> { ResultCode = 400, ResultMsg = "无ModId" };
+            if (!_IModService.IsLoginUserMods(new List<string> { modId }, userId))
+                return new ResultEntity<bool> { ResultCode = 400, ResultMsg = "非本人Mod" };
 
             var typesList = new List<ModTypeEntity>();
 
@@ -593,16 +610,11 @@ namespace ModsAPI.Controllers
                 dependenceList =
                     arr2.ToObject<List<ModDependenceEntity>>()
                     ?? new List<ModDependenceEntity>();
-
-                dependenceList.ForEach(x =>
-                {
-                    x.ModDependenceId = Guid.NewGuid().ToString();
-                });
             }
 
             var mod = new ModEntity
             {
-                ModId = (string)json.ModId,
+                ModId = modId,
                 Description = ((string)json.Description)?.Replace("\n", "</br>"),
                 VideoUrl = (string)json.VideoUrl,
                 PicUrl = (string)json.PicUrl,
@@ -716,7 +728,7 @@ namespace ModsAPI.Controllers
 
             var entity = new ModPointEntity
             {
-                ModPointId = Guid.NewGuid().ToString(), 
+                ModPointId = Guid.NewGuid().ToString(),
                 ModId = (string)json.ModId,
                 UserId = userId,
                 Point = point
@@ -730,7 +742,7 @@ namespace ModsAPI.Controllers
         /// </summary>
         /// <param name="json">{"ModId":"modId"}</param>
         /// <returns>ResultEntity(ModPointEntity)</returns>
-        [HttpPost(Name = "GetModPointByModId")]                                                                                                                                                                                                                                        
+        [HttpPost(Name = "GetModPointByModId")]
         public ResultEntity<ModPointEntity> GetModPointByModId([FromBody] dynamic json)
         {
             string? token = Request.Headers["Authorization"].FirstOrDefault()?.Replace("Bearer ", string.Empty, StringComparison.OrdinalIgnoreCase).Trim();
@@ -752,15 +764,20 @@ namespace ModsAPI.Controllers
         /// 更新评分（只能修改自己的评分，分值 1~5）
         /// </summary>
         /// <param name="json">
-        /// {"ModPointId":"id","ModId":"modId","Point":"5","UserId":"当前用户Id"}
+        /// {"ModPointId":"id","ModId":"modId","Point":"5"}
         /// </param>
         /// <returns>ResultEntity(ModPointEntity)</returns>
         [HttpPost(Name = "UpdateModPoint")]
         [Authorize]
         public ResultEntity<ModPointEntity> UpdateModPoint([FromBody] dynamic json)
         {
-            string? userId = GetUserId();
-            _ = _IAPILogService.WriteLogAsync("ModController/UpdateModPoint", userId ?? "", _IHttpContextAccessor.HttpContext.Connection.RemoteIpAddress?.ToString());
+            string? userId = User.FindFirst("UserId")?.Value;
+            if (string.IsNullOrWhiteSpace(userId))
+            {
+                Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return new ResultEntity<ModPointEntity> { ResultCode = 401, ResultMsg = "用户身份无效" };
+            }
+            _ = _IAPILogService.WriteLogAsync("ModController/UpdateModPoint", userId, _IHttpContextAccessor.HttpContext.Connection.RemoteIpAddress?.ToString());
             json = ParseJson(json);
 
             if (string.IsNullOrWhiteSpace((string)json.ModPointId))
@@ -779,12 +796,12 @@ namespace ModsAPI.Controllers
             var entity = new ModPointEntity
             {
                 ModPointId = (string)json.ModPointId,
-                UserId = (string)json.UserId, // 前端传入用于校验
+                UserId = userId,
                 ModId = (string)json.ModId,
                 Point = point
             };
 
-            var updated = _IModService.UpdateModPointEntity(entity);
+            var updated = _IModService.UpdateModPointEntity(entity, userId);
             if (updated == null)
                 return new ResultEntity<ModPointEntity> { ResultCode = 400, ResultMsg = "更新失败" };
 
@@ -792,7 +809,7 @@ namespace ModsAPI.Controllers
         }
 
         /// <summary>
-        /// 删除评分（当前用户 / 或管理控制）
+        /// 删除当前用户的评分
         /// </summary>
         /// <param name="json">{"ModPointId":"scoreId"}</param>
         /// <returns>ResultEntity(bool)</returns>
@@ -800,15 +817,20 @@ namespace ModsAPI.Controllers
         [Authorize]
         public ResultEntity<bool> DeleteModPoint([FromBody] dynamic json)
         {
-            string? userId = GetUserId();
-            _ = _IAPILogService.WriteLogAsync("ModController/DeleteModPoint", userId ?? "", _IHttpContextAccessor.HttpContext.Connection.RemoteIpAddress?.ToString());
+            string? userId = User.FindFirst("UserId")?.Value;
+            if (string.IsNullOrWhiteSpace(userId))
+            {
+                Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return new ResultEntity<bool> { ResultCode = 401, ResultMsg = "用户身份无效" };
+            }
+            _ = _IAPILogService.WriteLogAsync("ModController/DeleteModPoint", userId, _IHttpContextAccessor.HttpContext.Connection.RemoteIpAddress?.ToString());
             json = ParseJson(json);
 
             if (string.IsNullOrWhiteSpace((string)json.ModPointId))
                 return new ResultEntity<bool> { ResultCode = 400, ResultMsg = "无ModPointId" };
 
-            var ok = _IModService.DeleteModPoint((string)json.ModPointId);
-            return new ResultEntity<bool> { ResultCode = ok ? 200 : 500, ResultData = ok, ResultMsg = ok ? "删除成功" : "删除失败" };
+            var ok = _IModService.DeleteModPointById((string)json.ModPointId, userId);
+            return new ResultEntity<bool> { ResultCode = ok ? 200 : 400, ResultData = ok, ResultMsg = ok ? "删除成功" : "评分不存在或非本人评分" };
         }
 
         /// <summary>

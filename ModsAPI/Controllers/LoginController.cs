@@ -1,4 +1,4 @@
-﻿using Entity;
+using Entity;
 using Entity.User;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Cors;
@@ -7,10 +7,9 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using ModsAPI.tools;
 using Newtonsoft.Json;
-using Redis.Interface;
+using ModsAPI.Services;
 using Service.Interface;
 using Service.Realization;
-using System.IO.Compression;
 using System.Web;
 
 namespace ModsAPI.Controllers
@@ -27,26 +26,24 @@ namespace ModsAPI.Controllers
         private readonly IHttpContextAccessor _IHttpContextAccessor;
         private readonly IAPILogService _IAPILogService;
         private readonly IMailService _IMailService;
-        private readonly IRedisManageService _RedisManageService;
-        private static readonly System.Threading.SemaphoreSlim _mintcatUpdateLock = new(1, 1);
+        private readonly ILoginGuardService _loginGuard;
 
         /// <summary>
-        /// 初始化 LoginController 类的新实例，并注入所需的服务以支持用户认证、JWT 令牌生成、HTTP 上下文访问、API 日志记录、邮件发送及 Redis 管理功能。
+        /// 初始化 LoginController 类的新实例，并注入用户认证、JWT 令牌生成、HTTP 上下文访问、API 日志记录和邮件发送所需的服务。
         /// </summary>
         /// <param name="iUserService">用于处理用户相关操作的服务实例，如用户验证和信息查询。</param>
         /// <param name="jwtHelper">用于生成和验证 JWT 令牌的辅助工具实例。</param>
         /// <param name="iHttpContextAccessor">用于访问当前 HTTP 请求上下文的服务实例。</param>
         /// <param name="iAPILogService">用于记录 API 调用日志的服务实例。</param>
         /// <param name="iMailService">用于发送邮件通知的服务实例。</param>
-        /// <param name="redisManageService">用于管理 Redis 缓存和会话的服务实例。</param>
-        public LoginController(IUserService iUserService, JwtHelper jwtHelper, IHttpContextAccessor iHttpContextAccessor, IAPILogService iAPILogService, IMailService iMailService, IRedisManageService redisManageService)
+        public LoginController(IUserService iUserService, JwtHelper jwtHelper, IHttpContextAccessor iHttpContextAccessor, IAPILogService iAPILogService, IMailService iMailService, ILoginGuardService loginGuard)
         {
             _IUserService = iUserService;
             _JwtHelper = jwtHelper;
             _IHttpContextAccessor = iHttpContextAccessor;
             _IAPILogService = iAPILogService;
             _IMailService = iMailService;
-            _RedisManageService = redisManageService;
+            _loginGuard = loginGuard;
         }
 
         /// <summary>
@@ -74,9 +71,15 @@ namespace ModsAPI.Controllers
             }
             #endregion
 
-            var UserInfo = _IUserService.Login((string)json.LoginAccount, (string)json.Password);
+            string account = (string)json.LoginAccount;
+            if (account.Length > 320) return new ResultEntity<ResponseToken> { ResultCode = 400, ResultMsg = "请检查账号或密码" };
+            var guardAccount = _IUserService.GetCanonicalLoginAccount(account);
+            var attempt = _loginGuard.BeginAttempt(guardAccount);
+            if (attempt.Count > 5) return new ResultEntity<ResponseToken> { ResultCode = 429, ResultMsg = "尝试次数过多，请稍后再试" };
+            var UserInfo = _IUserService.Login(account, (string)json.Password);
             if (UserInfo != null && UserInfo.UserId != null)
             {
+                _loginGuard.CompleteSuccess(guardAccount, attempt);
                 return new ResultEntity<ResponseToken> { ResultData = _JwtHelper.CreateToken(UserInfo) };
             }
             return new ResultEntity<ResponseToken> { ResultMsg = "账号或密码错误" };
@@ -90,7 +93,7 @@ namespace ModsAPI.Controllers
         [HttpPost(Name = "CreateToken")]
         [EnableRateLimiting("Concurrency")]
         [Authorize]
-        public ResultEntity<ResponseToken> CreateToken([FromBody] dynamic json)
+        public async Task<ResultEntity<ResponseToken>> CreateToken([FromBody] dynamic json)
         {
             #region 记录访问
             var token = Request.Headers["Authorization"].FirstOrDefault()?.Replace("Bearer ", "");
@@ -110,16 +113,23 @@ namespace ModsAPI.Controllers
             }
             #endregion
 
-            var UserInfo = _IUserService.Login((string)json.LoginAccount, (string)json.Password);
+            string account = (string)json.LoginAccount;
+            if (account.Length > 320) return new ResultEntity<ResponseToken> { ResultCode = 400, ResultMsg = "请检查账号或密码" };
+            var guardAccount = _IUserService.GetCanonicalLoginAccount(account);
+            var attempt = _loginGuard.BeginAttempt(guardAccount);
+            if (attempt.Count > 5) return new ResultEntity<ResponseToken> { ResultCode = 429, ResultMsg = "尝试次数过多，请稍后再试" };
+            var UserInfo = _IUserService.Login(account, (string)json.Password);
             if (UserInfo != null && UserInfo.UserId != null)
             {
+                _loginGuard.CompleteSuccess(guardAccount, attempt);
                 //if (!string.IsNullOrWhiteSpace(UserInfo.Token))
                 //{
                 //    return new ResultEntity<ResponseToken>() { ResultData = new ResponseToken() { Token = UserInfo.Token } };
                 //}
                 var res = _JwtHelper.CreateYearsToken(UserInfo);
                 UserInfo.Token = res.Token;
-                _IUserService.UpdateUserAsync(UserInfo);
+                UserInfo.Password = null;
+                await _IUserService.UpdateUserAsync(UserInfo);
                 return new ResultEntity<ResponseToken> { ResultData = res };
             }
             return new ResultEntity<ResponseToken> { ResultMsg = "账号或密码错误" };
@@ -184,6 +194,7 @@ namespace ModsAPI.Controllers
         /// <param name="json">{"Mail":""}</param>
         /// <returns></returns>
         [HttpPost(Name = "SendVerificationCode")]
+        [EnableRateLimiting("PasswordReset")]
         public async Task<ResultEntity<bool>> SendVerificationCodeAsync([FromBody] dynamic json)
         {
             var Mail = string.Empty;
@@ -192,6 +203,7 @@ namespace ModsAPI.Controllers
             Mail = (string)json.Mail;
             await _IAPILogService.WriteLogAsync($"{GetType().Name}/SendVerificationCodeAsync", Mail, _IHttpContextAccessor.HttpContext.Connection.RemoteIpAddress.ToString());
             #endregion
+            if (!string.IsNullOrWhiteSpace(Mail) && Mail.Length <= 320) Mail = _IUserService.GetCanonicalLoginAccount(Mail);
             var resultMsg = await _IMailService.SendVerificationCodeAsync(Mail, _IHttpContextAccessor.HttpContext.Connection.RemoteIpAddress.ToString());
             if (resultMsg == string.Empty)
             {
@@ -209,6 +221,7 @@ namespace ModsAPI.Controllers
         /// <param name="json">{"Mail":"","VerificationCode":"","Password":""}</param>
         /// <returns></returns>
         [HttpPost(Name = "VerifyEmailCodeAndChangePassWord")]
+        [EnableRateLimiting("PasswordReset")]
         public async Task<ResultEntity<bool>> VerifyEmailCodeAndChangePassWordAsync([FromBody] dynamic json)
         {
             var Mail = string.Empty;
@@ -234,18 +247,16 @@ namespace ModsAPI.Controllers
             {
                 return new ResultEntity<bool> { ResultData = false, ResultMsg = "缺少Password" };
             }
+            if (Mail.Length > 320)
+            {
+                return new ResultEntity<bool> { ResultData = false, ResultMsg = "邮箱无效" };
+            }
             #endregion
-            if (await _IMailService.VerifyEmailCodeAsync(Mail, VerificationCode))
-            {
-                if (await _IUserService.UpdateUserPasswordAsync(Mail, Password))
-                {
-                    await _IMailService.UpdateCatchState(Mail);
-                }
-            }
-            else
-            {
+            Mail = _IUserService.GetCanonicalLoginAccount(Mail);
+            if (!await _IMailService.VerifyEmailCodeAsync(Mail, VerificationCode))
                 return new ResultEntity<bool> { ResultData = false, ResultMsg = "验证码不正确" };
-            }
+            if (!await _IUserService.UpdateUserPasswordAsync(Mail, Password))
+                return new ResultEntity<bool> { ResultCode = 400, ResultData = false, ResultMsg = "修改密码失败" };
             return new ResultEntity<bool> { ResultData = true };
         }
 
@@ -261,7 +272,7 @@ namespace ModsAPI.Controllers
             #region 记录访问
             var token = (string)json.Token;
             string UserId = string.Empty;
-            if (string.IsNullOrWhiteSpace(token)) { UserId = _JwtHelper.GetTokenStr(token, "UserId"); }
+            if (!string.IsNullOrWhiteSpace(token)) { UserId = _JwtHelper.GetTokenStr(token, "UserId"); }
             var refreshToken = (string)json.RefreshToken;
             _IAPILogService.WriteLogAsync("LoginController/RefreshToken", UserId, _IHttpContextAccessor.HttpContext.Connection.RemoteIpAddress.ToString());
             #endregion
@@ -290,9 +301,13 @@ namespace ModsAPI.Controllers
                     return new ResultEntity<ResponseToken> { ResultCode = 401, ResultMsg = "Token续签失败" };
                 }
             }
-            catch (Exception ex)
+            catch (Microsoft.IdentityModel.Tokens.SecurityTokenException)
             {
-                return new ResultEntity<ResponseToken> { ResultCode = 500, ResultMsg = $"Token续签异常: {ex.Message}" };
+                return new ResultEntity<ResponseToken> { ResultCode = 401, ResultMsg = "Token续签失败" };
+            }
+            catch (ArgumentException)
+            {
+                return new ResultEntity<ResponseToken> { ResultCode = 401, ResultMsg = "Token续签失败" };
             }
         }
 
@@ -339,265 +354,12 @@ namespace ModsAPI.Controllers
             return null;
         }
 
-        /// <summary>
-        /// 处理一个 HTTP POST 请求以执行更新 Mintcat 操作。
-        /// </summary>
+        /// <summary>手动更新 Mintcat 安装包。</summary>
         [HttpPost(Name = "Mintcat")]
-        public async Task<ResultEntity<bool>> Mintcat()
+        [Authorize(Roles = "Developer")]
+        public Task<ResultEntity<bool>> Mintcat([FromServices] MintcatUpdateService updateService, CancellationToken cancellationToken)
         {
-            // 尝试立即获取锁，避免请求堆积；拿不到就直接返回
-            if (!await _mintcatUpdateLock.WaitAsync(0))
-            {
-                return new ResultEntity<bool> { ResultData = false, ResultMsg = "Mintcat 更新任务正在执行，请稍后重试" };
-            }
-
-            try
-            {
-                var destDir = @"C:\Web\dist\assets";
-                Directory.CreateDirectory(destDir);
-
-                // 从文件名提取版本（示例：mintcat_0.5.0_x64-setup.exe）
-                static string? GetVersionFromName(string name)
-                {
-                    var m = System.Text.RegularExpressions.Regex.Match(name ?? string.Empty, @"mintcat[_\-]?v?([0-9]+(?:\.[0-9]+)*)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                    return m.Success ? m.Groups[1].Value : null;
-                }
-
-                string? localVersion = null;
-                var localExeFiles = Directory.EnumerateFiles(destDir, "mintcat*.exe", SearchOption.TopDirectoryOnly)
-                                             .Select(Path.GetFileName)
-                                             .ToList();
-                foreach (var f in localExeFiles)
-                {
-                    var v = GetVersionFromName(f);
-                    if (v == null) continue;
-                    if (localVersion == null)
-                    {
-                        localVersion = v;
-                    }
-                    else
-                    {
-                        int CompareVer(string a, string b)
-                        {
-                            if (a == null && b == null) return 0;
-                            if (a == null) return -1;
-                            if (b == null) return 1;
-                            var aa = a.Split('.').Select(s => int.TryParse(s, out var n) ? n : 0).ToArray();
-                            var bb = b.Split('.').Select(s => int.TryParse(s, out var n) ? n : 0).ToArray();
-                            var len = Math.Max(aa.Length, bb.Length);
-                            for (int i = 0; i < len; i++)
-                            {
-                                var av = i < aa.Length ? aa[i] : 0;
-                                var bv = i < bb.Length ? bb[i] : 0;
-                                if (av != bv) return av > bv ? 1 : -1;
-                            }
-                            return 0;
-                        }
-
-                        if (CompareVer(v, localVersion) > 0) localVersion = v;
-                    }
-                }
-
-                var apiUrl = "https://api.github.com/repos/iriscats/mintcat/releases/latest";
-                using var http = new HttpClient();
-                http.DefaultRequestHeaders.UserAgent.ParseAdd("ModsAPI-Mintcat-Updater");
-                http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github.v3+json");
-
-                var resp = await http.GetAsync(apiUrl);
-                if (!resp.IsSuccessStatusCode)
-                    return new ResultEntity<bool> { ResultData = false, ResultMsg = $"无法获取 release 信息: {resp.StatusCode}" };
-
-                var body = await resp.Content.ReadAsStringAsync();
-                var jo = Newtonsoft.Json.Linq.JObject.Parse(body);
-
-                var latestVersion = (string?)jo["tag_name"];
-                if (!string.IsNullOrWhiteSpace(latestVersion) && latestVersion.StartsWith("v", StringComparison.OrdinalIgnoreCase))
-                    latestVersion = latestVersion.Substring(1);
-
-                var assets = jo["assets"] as Newtonsoft.Json.Linq.JArray;
-                if (assets == null || assets.Count == 0)
-                    return new ResultEntity<bool> { ResultData = false, ResultMsg = "未在 release 中发现 assets" };
-
-                Newtonsoft.Json.Linq.JToken? chosen = null;
-                foreach (var a in assets)
-                {
-                    var name = (string?)a["name"];
-                    if (string.IsNullOrWhiteSpace(name)) continue;
-                    if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
-                        name.IndexOf("mintcat", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        chosen = a;
-                        break;
-                    }
-                }
-
-                if (chosen == null)
-                {
-                    foreach (var a in assets)
-                    {
-                        var name = (string?)a["name"];
-                        if (string.IsNullOrWhiteSpace(name)) continue;
-                        if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                        {
-                            chosen = a;
-                            break;
-                        }
-                    }
-                }
-
-                if (chosen == null)
-                    return new ResultEntity<bool> { ResultData = false, ResultMsg = "未找到可下载的 exe 资源" };
-
-                var assetName = (string?)chosen["name"];
-                var downloadUrl = (string?)chosen["browser_download_url"];
-                if (string.IsNullOrWhiteSpace(downloadUrl) || string.IsNullOrWhiteSpace(assetName))
-                    return new ResultEntity<bool> { ResultData = false, ResultMsg = "找到资源但无下载地址" };
-
-                if (string.IsNullOrWhiteSpace(latestVersion))
-                    latestVersion = GetVersionFromName(assetName);
-
-                var redisKey = "mintcat:latest";
-                string? redisVal = null;
-                try
-                {
-                    redisVal = await _RedisManageService.GetAsync<string>(redisKey, 4);
-                }
-                catch
-                {
-                    redisVal = null;
-                }
-
-                if (!string.IsNullOrWhiteSpace(redisVal) &&
-                    !string.IsNullOrWhiteSpace(latestVersion) &&
-                    string.Equals(redisVal, latestVersion, StringComparison.Ordinal))
-                {
-                    return new ResultEntity<bool> { ResultData = true, ResultMsg = "已是最新版本（记录）" };
-                }
-
-                int CompareVersionsPublic(string a, string b)
-                {
-                    if (a == null && b == null) return 0;
-                    if (a == null) return -1;
-                    if (b == null) return 1;
-                    var aa = a.Split('.').Select(s => int.TryParse(s, out var n) ? n : 0).ToArray();
-                    var bb = b.Split('.').Select(s => int.TryParse(s, out var n) ? n : 0).ToArray();
-                    var len = Math.Max(aa.Length, bb.Length);
-                    for (int i = 0; i < len; i++)
-                    {
-                        var av = i < aa.Length ? aa[i] : 0;
-                        var bv = i < bb.Length ? bb[i] : 0;
-                        if (av != bv) return av > bv ? 1 : -1;
-                    }
-                    return 0;
-                }
-
-                if (!string.IsNullOrWhiteSpace(localVersion) &&
-                    !string.IsNullOrWhiteSpace(latestVersion) &&
-                    CompareVersionsPublic(latestVersion, localVersion) <= 0)
-                {
-                    try
-                    {
-                        await _RedisManageService.SetAsync(redisKey, latestVersion, TimeSpan.FromHours(4), 4);
-                    }
-                    catch
-                    {
-                    }
-
-                    return new ResultEntity<bool> { ResultData = true, ResultMsg = "已是最新版本（本地）" };
-                }
-
-                var filePath = Path.Combine(destDir, assetName);
-                using (var resp2 = await http.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead))
-                {
-                    if (!resp2.IsSuccessStatusCode)
-                        return new ResultEntity<bool> { ResultData = false, ResultMsg = $"下载失败: {resp2.StatusCode}" };
-
-                    using var fs = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None);
-                    await resp2.Content.CopyToAsync(fs);
-                }
-
-                var zipPath = Path.Combine(destDir, "mintcat-BvUg5ULE.zip");
-                var tempZipPath = Path.Combine(destDir, $"mintcat-{Guid.NewGuid():N}.tmp.zip");
-
-                const int maxReplaceRetryCount = 5;
-                const int replaceRetryDelayMs = 200;
-
-                static bool IsReplaceRetryable(Exception ex)
-                {
-                    return ex is IOException || ex is UnauthorizedAccessException;
-                }
-
-                async Task ReplaceZipWithRetryAsync(string tempPath, string targetPath)
-                {
-                    Exception? lastEx = null;
-
-                    for (var i = 1; i <= maxReplaceRetryCount; i++)
-                    {
-                        try
-                        {
-                            if (System.IO.File.Exists(targetPath))
-                            {
-                                System.IO.File.Replace(tempPath, targetPath, null, ignoreMetadataErrors: true);
-                            }
-                            else
-                            {
-                                System.IO.File.Move(tempPath, targetPath);
-                            }
-
-                            return;
-                        }
-                        catch (Exception ex) when (IsReplaceRetryable(ex) && i < maxReplaceRetryCount)
-                        {
-                            lastEx = ex;
-                            await Task.Delay(replaceRetryDelayMs * i);
-                        }
-                    }
-
-                    throw new IOException($"替换 zip 失败，已重试 {maxReplaceRetryCount} 次", lastEx);
-                }
-
-                try
-                {
-                    using (var archive = ZipFile.Open(tempZipPath, ZipArchiveMode.Create))
-                    {
-                        archive.CreateEntryFromFile(filePath, assetName, CompressionLevel.SmallestSize);
-                    }
-
-                    await ReplaceZipWithRetryAsync(tempZipPath, zipPath);
-                }
-                catch (Exception exZip)
-                {
-                    return new ResultEntity<bool> { ResultData = false, ResultMsg = $"下载成功但压缩替换失败: {exZip.Message}" };
-                }
-                finally
-                {
-                    if (System.IO.File.Exists(tempZipPath))
-                    {
-                        try { System.IO.File.Delete(tempZipPath); } catch { }
-                    }
-                }
-
-                if (!string.IsNullOrWhiteSpace(latestVersion))
-                {
-                    try
-                    {
-                        await _RedisManageService.SetAsync(redisKey, latestVersion, TimeSpan.FromHours(4), 4);
-                    }
-                    catch
-                    {
-                    }
-                }
-
-                return new ResultEntity<bool> { ResultData = true, ResultMsg = "已下载并打包为 mintcat.zip" };
-            }
-            catch (Exception ex)
-            {
-                return new ResultEntity<bool> { ResultData = false, ResultMsg = ex.Message };
-            }
-            finally
-            {
-                _mintcatUpdateLock.Release();
-            }
+            return updateService.UpdateAsync(cancellationToken);
         }
     }
 }

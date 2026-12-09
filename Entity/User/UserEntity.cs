@@ -1,4 +1,4 @@
-﻿using Entity.Approve;
+using Entity.Approve;
 using Entity.File;
 using Entity.Mod;
 using System;
@@ -33,6 +33,11 @@ namespace Entity.User
         /// 密码
         /// </summary>
         public string? Password { get; set; }
+
+        [System.Runtime.Serialization.IgnoreDataMember]
+        [Newtonsoft.Json.JsonIgnore]
+        [System.Text.Json.Serialization.JsonIgnore]
+        public string? SecurityStamp { get; set; }
         /// <summary>
         /// 创建时间
         /// </summary>

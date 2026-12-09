@@ -1,4 +1,4 @@
-﻿using EF.Interface;
+using EF.Interface;
 using MailKit.Net.Smtp;
 using MimeKit;
 using Microsoft.EntityFrameworkCore;
@@ -7,6 +7,8 @@ using Redis.Interface;
 using Service.Interface;
 using System;
 using System.Threading.Tasks;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace Service.Realization
 {
@@ -25,6 +27,7 @@ namespace Service.Realization
 
         public async Task<string> SendVerificationCodeAsync(string recipientEmail, string IP)
         {
+            if (string.IsNullOrWhiteSpace(recipientEmail) || recipientEmail.Length > 320) return "邮箱无效";
             var verificationCode = GenerateRandomCode();
 
             // 检查用户中是否有此邮箱
@@ -32,13 +35,6 @@ namespace Service.Realization
             if (user == null)
             {
                 return "未找到该用户。";
-            }
-
-            // 检查邮箱是否已发送过验证码
-            string redisKey = $"MailVerification:{recipientEmail}";
-            if (await _redisService.KeyExistsAsync(redisKey, 2))
-            {
-                return "该邮箱已发送过验证码，请24小时后再试。";
             }
 
             // 从配置文件中读取 Smtp 配置
@@ -49,6 +45,11 @@ namespace Service.Realization
             }
 
             // 随机选择一个 SMTP 配置
+            var keys = VerificationKeys(recipientEmail);
+            var digest = CodeDigest(recipientEmail, verificationCode) + ":" + Guid.NewGuid().ToString("N");
+            var reserved = await _redisService.EvaluateAsync("if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end; redis.call('SET', KEYS[1], '1', 'EX', 60); redis.call('SET', KEYS[2], ARGV[1], 'EX', 600); redis.call('DEL', KEYS[3]); return 1", keys, new[] { digest }, 2);
+            if (reserved == 0) return "验证码发送过于频繁，请稍后再试。";
+
             var random = new Random();
             var selectedConfig = smtpConfigs[random.Next(smtpConfigs.Length)];
 
@@ -73,77 +74,55 @@ namespace Service.Realization
                 }
                 catch (SmtpCommandException ex)
                 {
+                    await ReleaseCodeAsync(keys, digest);
                     return $"SMTP 命令错误: {ex.Message} (Code: {ex.StatusCode})";
                 }
                 catch (SmtpProtocolException ex)
                 {
+                    await ReleaseCodeAsync(keys, digest);
                     return $"SMTP 协议错误: {ex.Message}";
                 }
                 catch (IOException ex)
                 {
+                    await ReleaseCodeAsync(keys, digest);
                     return $"IO 错误: {ex.Message}";
                 }
                 catch (Exception ex)
                 {
+                    await ReleaseCodeAsync(keys, digest);
                     return $"未知错误: {ex.Message}";
                 }
             }
 
-            // 将验证码和状态信息存入 Redis，设置 24 小时过期时间
-            var mailInfo = new MailInfo
-            {
-                RecipientEmail = recipientEmail,
-                SentTime = DateTime.Now,
-                Status = "0", // 已发送
-                IP = IP,
-                VerificationCode = verificationCode
-            };
-
-            await _redisService.SetAsync(redisKey, mailInfo, TimeSpan.FromHours(24), 2);
-            return string.Empty; // 返回验证码
+            return string.Empty;
         }
 
-        public Task<bool> UpdateCatchState(string recipientEmail)
+        private Task<long> ReleaseCodeAsync(string[] keys, string digest)
         {
-            string redisKey = $"MailVerification:{recipientEmail}";
-            // 检查缓存中是否存在验证码
-            var mailInfo = _redisService.Get<MailInfo>(redisKey, 2);
-            if (mailInfo == null)
-            {
-                return Task.FromResult(false); // 验证失败
-            }
-            // 更新状态为已修改（200）
-            mailInfo.Status = "200";
-            _redisService.Set(redisKey, mailInfo, TimeSpan.FromHours(24), 2); // 重置过期时间为24小时
-            return Task.FromResult(true); // 更新成功
+            return _redisService.EvaluateAsync("if redis.call('GET', KEYS[2]) == ARGV[1] then redis.call('DEL', KEYS[1], KEYS[2], KEYS[3]); return 1 end; return 0", keys, new[] { digest }, 2);
         }
 
         public async Task<bool> VerifyEmailCodeAsync(string recipientEmail, string verificationCode)
         {
-            string redisKey = $"MailVerification:{recipientEmail}";
-
-            // 检查缓存中是否存在验证码
-            var mailInfo = await _redisService.GetAsync<MailInfo>(redisKey, 2);
-            if (mailInfo == null || mailInfo.VerificationCode != verificationCode)
-            {
-                return false; // 验证失败
-            }
-            if (mailInfo.Status != "0" || mailInfo.SentTime.Value.AddMinutes(10) < DateTime.Now)
-            {
-                return false; // 验证失败
-            }
-            // 更新状态为已验证（100）
-            mailInfo.Status = "100";
-            await _redisService.SetAsync(redisKey, mailInfo, TimeSpan.FromHours(24), 2); // 重置过期时间为24小时
-
-            return true; // 验证成功
+            if (string.IsNullOrWhiteSpace(recipientEmail) || recipientEmail.Length > 320 || verificationCode == null || verificationCode.Length != 6 || !verificationCode.All(c => c >= '0' && c <= '9')) return false;
+            var keys = VerificationKeys(recipientEmail);
+            var result = await _redisService.EvaluateAsync("local code = redis.call('GET', KEYS[2]); if not code then return 0 end; local n = redis.call('INCR', KEYS[3]); if n == 1 then redis.call('PEXPIRE', KEYS[3], math.max(1, redis.call('PTTL', KEYS[2]))) end; if string.sub(code, 1, 64) == ARGV[1] then redis.call('DEL', KEYS[2], KEYS[3]); return 1 end; if n >= 5 then redis.call('DEL', KEYS[2], KEYS[3]) end; return 0", keys, new[] { CodeDigest(recipientEmail, verificationCode) }, 2);
+            return result == 1;
         }
 
-        private string GenerateRandomCode()
+        private static string[] VerificationKeys(string email)
         {
-            var random = new Random();
-            return random.Next(100000, 999999).ToString(); // 生成 6 位随机数字
+            var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(email.Trim().ToUpperInvariant())));
+            return new[] { "MailCode:Cooldown:" + hash, "MailCode:Code:" + hash, "MailCode:Attempts:" + hash };
         }
+
+        private string CodeDigest(string email, string code)
+        {
+            var key = Encoding.UTF8.GetBytes(_configuration["JwtSettings:SecrentKey"] ?? throw new InvalidOperationException("JWT key missing"));
+            return Convert.ToHexString(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(email.Trim().ToUpperInvariant() + ":" + code)));
+        }
+
+        private static string GenerateRandomCode() => RandomNumberGenerator.GetInt32(100000, 1000000).ToString();
 
         private class SmtpConfig
         {
@@ -153,13 +132,5 @@ namespace Service.Realization
             public string SenderPassword { get; set; }
         }
 
-        private class MailInfo
-        {
-            public string? RecipientEmail { get; set; }
-            public DateTime? SentTime { get; set; }
-            public string? Status { get; set; } // 0-已发送，100-已验证，200-已修改
-            public string? IP { get; set; }
-            public string? VerificationCode { get; set; }
-        }
     }
 }

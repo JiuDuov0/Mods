@@ -15,5 +15,6 @@ namespace Service.Interface
         public FilesEntity GetFilesEntityById(string FileId);
         public ModEntity AddModDownLoadCount(string FileId);
         public ModEntity CheckMod(string FileId);
+        public bool CanDownloadModFile(string fileId, string? userId, bool isReviewer);
     }
 }

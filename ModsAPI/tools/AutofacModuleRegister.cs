@@ -2,6 +2,7 @@
 using EF;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
+using ModsAPI.Services;
 using Redis.Interface;
 using Redis.Realization;
 using System.Reflection;
@@ -51,6 +52,10 @@ namespace ModsAPI.tools
             builder.RegisterAssemblyTypes(serviceAssembly).Where(type => type.Name.EndsWith("Service")).AsImplementedInterfaces();
 
             builder.RegisterType<JwtHelper>().InstancePerLifetimeScope();
+
+            builder.RegisterType<MintcatUpdateService>().AsSelf().SingleInstance();
+
+            builder.RegisterType<MintcatUpdateWorker>().As<IHostedService>().SingleInstance();
         }
     }
 }
