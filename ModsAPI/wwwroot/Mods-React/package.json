@@ -1,5 +1,40 @@
 {
+  "name": "modcat-react-antd",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host localhost --port 5173 --strictPort",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "test": "vitest run",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@ant-design/icons": "^6.3.4",
+    "antd": "^6.7.3",
+    "axios": "^1.22.0",
+    "dayjs": "^1.11.23",
+    "dompurify": "^3.5.1",
+    "echarts": "^6.1.0",
+    "echarts-for-react": "^3.1.0",
+    "idb-keyval": "^6.3.0",
+    "js-sha256": "^1.1.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.7"
+  },
   "devDependencies": {
-    "@tailwindcss/postcss": "^4.3.0"
+    "@playwright/test": "^1.65.2",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "axios-mock-adapter": "^2.1.0",
+    "jsdom": "^29.1.1",
+    "prettier": "^3.10.2",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
   }
 }
