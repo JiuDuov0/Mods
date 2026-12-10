@@ -5,7 +5,6 @@ import {
   Card,
   Col,
   Flex,
-  Image,
   Input,
   Popconfirm,
   Rate,
@@ -15,93 +14,161 @@ import {
   Spin,
   Tag,
   Typography,
+  theme,
 } from "antd";
 import { PictureOutlined } from "@ant-design/icons";
 import { Link, useNavigate } from "react-router-dom";
 import { errorText, post } from "../api";
 import { Game, Item, queryUrl, safeUrl } from "../model";
 import { useStateContext } from "../state";
-import { LoadState, NoData, Page, Pager, useLoad, useTask } from "../ui";
+import { NoData, Page, useLoad, useTask } from "../ui";
+const PAGE_SIZE = 12;
+
 export function Games() {
-  const [page, setPage] = useState(1),
-    [search, setSearch] = useState("");
-  const { setGame } = useStateContext(),
-    nav = useNavigate();
-  const load = useLoad<Game[]>(
-    () =>
-      post("/Game/GetGamePageList", {
-        Skip: (page - 1) * 12,
-        Take: 12,
-        Search: search,
-      }),
-    [page, search],
-  );
+  const [search, setSearch] = useState("");
   return (
     <Page title="选择游戏">
       <Input.Search
         placeholder="搜索游戏"
         allowClear
         enterButton="搜索"
-        onSearch={(v) => {
-          setSearch(v);
-          setPage(1);
-        }}
+        onSearch={setSearch}
       />
-      <LoadState {...load}>
-        <Row gutter={[16, 16]}>
-          {load.data?.map((g) => (
-            <Col xs={24} sm={12} lg={8} key={g.GameId}>
-              <Card
-                title={g.GameName}
-                cover={
-                  safeUrl(g.Picture) ? (
-                    <Image
+      <GameResults key={search} search={search} />
+    </Page>
+  );
+}
+
+function GameResults({ search }: { search: string }) {
+  const { setGame } = useStateContext(),
+    nav = useNavigate();
+  const [games, setGames] = useState<Game[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [hasMore, setHasMore] = useState(true);
+  const offset = useRef(0);
+  const gameIds = useRef(new Set<string>());
+  const busy = useRef(false);
+  const more = useRef(true);
+  const generation = useRef(0);
+  const grid = useRef<HTMLDivElement>(null);
+
+  const loadMore = useCallback(async () => {
+    if (busy.current || !more.current) return;
+    busy.current = true;
+    const request = generation.current;
+    setLoading(true);
+    setError("");
+    try {
+      const data = await post<Game[]>("/Game/GetGamePageList", {
+        Skip: offset.current,
+        Take: PAGE_SIZE,
+        Search: search,
+      });
+      if (request !== generation.current) return;
+      const fresh = data.filter((game) => {
+        if (gameIds.current.has(game.GameId)) return false;
+        gameIds.current.add(game.GameId);
+        return true;
+      });
+      offset.current += data.length;
+      more.current = data.length === PAGE_SIZE && fresh.length > 0;
+      setGames((previous) => [...previous, ...fresh]);
+      setHasMore(more.current);
+    } catch (e) {
+      if (request === generation.current) setError(errorText(e));
+    } finally {
+      if (request === generation.current) {
+        busy.current = false;
+        setLoading(false);
+      }
+    }
+  }, [search]);
+
+  useEffect(() => {
+    loadMore();
+    return () => {
+      generation.current++;
+      busy.current = false;
+    };
+  }, [loadMore]);
+  useNearEnd(grid, games.length, !loading && !error && hasMore, loadMore);
+
+  return (
+    <>
+      <Row gutter={[16, 16]} ref={grid}>
+        {games.map((g) => (
+          <Col xs={24} sm={12} lg={8} key={g.GameId}>
+            <Card
+              className="game-card"
+              title={g.GameName}
+              cover={
+                <div className="game-card-cover">
+                  <PictureOutlined aria-hidden="true" />
+                  {safeUrl(g.Picture) && (
+                    <img
                       src={safeUrl(g.Picture)}
                       alt={g.GameName}
-                      preview={false}
+                      onError={(event) => {
+                        event.currentTarget.style.display = "none";
+                      }}
                     />
-                  ) : undefined
-                }
-                actions={[
-                  <Button
-                    type="primary"
-                    onClick={() => {
-                      setGame(g);
-                      nav("/home");
-                    }}
-                  >
-                    浏览 Mod
-                  </Button>,
-                ]}
-              >
-                <Typography.Text type="secondary">{g.GameId}</Typography.Text>
-              </Card>
-            </Col>
-          ))}
-        </Row>
-        {!load.data?.length && <NoData />}
-        <Pager
-          page={page}
-          size={12}
-          count={load.data?.length || 0}
-          onChange={setPage}
+                  )}
+                </div>
+              }
+              actions={[
+                <Button
+                  type="primary"
+                  onClick={() => {
+                    setGame(g);
+                    nav("/home");
+                  }}
+                >
+                  浏览 Mod
+                </Button>,
+              ]}
+            >
+              <Typography.Text type="secondary">{g.GameId}</Typography.Text>
+            </Card>
+          </Col>
+        ))}
+      </Row>
+      {!loading && !error && !games.length && <NoData />}
+      {error && (
+        <Alert
+          type="error"
+          showIcon
+          message={error}
+          action={<Button onClick={loadMore}>重试</Button>}
         />
-      </LoadState>
-    </Page>
+      )}
+      <div className="catalog-load-state" role="status" aria-live="polite">
+        {loading ? (
+          <Spin tip="正在加载更多游戏">
+            <div className="catalog-loading" />
+          </Spin>
+        ) : !hasMore && games.length > 0 ? (
+          <Typography.Text type="secondary">已加载全部游戏</Typography.Text>
+        ) : null}
+      </div>
+    </>
   );
 }
 export function ModCards({
   items,
   mine = false,
   refresh,
+  gridRef,
 }: {
   items: Item[];
   mine?: boolean;
   refresh: () => void;
+  gridRef?: React.Ref<HTMLDivElement>;
 }) {
   const { session } = useStateContext(),
     nav = useNavigate(),
     task = useTask();
+  const { token } = theme.useToken();
   async function subscribe(m: Item) {
     if (!session) {
       nav("/");
@@ -119,11 +186,22 @@ export function ModCards({
     );
   }
   return (
-    <div className="mod-grid">
+    <div className="mod-grid" ref={gridRef}>
       {items.map((m) => (
-        <Card className="mod-card" variant="borderless" key={m.ModId}>
+        <Card
+          className="mod-card"
+          key={m.ModId}
+          style={{
+            background: token.colorFillAlter,
+            borderColor: token.colorBorder,
+          }}
+        >
           <div className="mod-card-content">
-            <div className="mod-card-cover">
+            <Link
+              className="mod-card-cover"
+              to={queryUrl("/modDetail", { ModId: m.ModId })}
+              aria-label={`查看 ${m.Name} 的详情`}
+            >
               <PictureOutlined aria-hidden="true" />
               {safeUrl(m.PicUrl) && (
                 <img
@@ -136,7 +214,7 @@ export function ModCards({
                   }}
                 />
               )}
-            </div>
+            </Link>
             <Link
               className="mod-card-title"
               to={queryUrl("/modDetail", { ModId: m.ModId })}
@@ -144,7 +222,7 @@ export function ModCards({
               {m.Name}
             </Link>
             <div className="mod-card-meta">
-              <Space wrap size={[0, 6]} className="mod-card-tags">
+              <Space wrap size={[12, 8]} className="mod-card-tags">
                 {(m.ModTypeEntities || []).map((t: Item, i: number) => (
                   <Tag key={t.TypesId || i}>
                     {t.Types?.TypeName || t.TypeName || "标签"}
@@ -317,8 +395,6 @@ export default function Catalog({
   );
 }
 
-const PAGE_SIZE = 12;
-
 function CatalogResults({
   route,
   gameId,
@@ -345,7 +421,7 @@ function CatalogResults({
   const busy = useRef(false);
   const more = useRef(true);
   const generation = useRef(0);
-  const sentinel = useRef<HTMLDivElement>(null);
+  const grid = useRef<HTMLDivElement>(null);
 
   const loadMore = useCallback(async () => {
     if (busy.current || !more.current) return;
@@ -390,28 +466,11 @@ function CatalogResults({
     };
   }, [loadMore]);
 
-  useEffect(() => {
-    if (
-      !sentinel.current ||
-      loading ||
-      error ||
-      !hasMore ||
-      typeof IntersectionObserver === "undefined"
-    )
-      return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) loadMore();
-      },
-      { rootMargin: "400px 0px" },
-    );
-    observer.observe(sentinel.current);
-    return () => observer.disconnect();
-  }, [loadMore, items, loading, error, hasMore]);
+  useNearEnd(grid, items.length, !loading && !error && hasMore, loadMore);
 
   return (
     <>
-      <ModCards items={items} mine={mine} refresh={refresh} />
+      <ModCards items={items} mine={mine} refresh={refresh} gridRef={grid} />
       {!loading && !error && !items.length && <NoData />}
       {error && (
         <Alert
@@ -421,12 +480,7 @@ function CatalogResults({
           action={<Button onClick={loadMore}>重试</Button>}
         />
       )}
-      <div
-        ref={sentinel}
-        className="catalog-load-state"
-        role="status"
-        aria-live="polite"
-      >
+      <div className="catalog-load-state" role="status" aria-live="polite">
         {loading ? (
           <Spin tip="正在加载更多 Mod">
             <div className="catalog-loading" />
@@ -435,12 +489,49 @@ function CatalogResults({
           <Typography.Text type="secondary">已加载全部 Mod</Typography.Text>
         ) : null}
       </div>
-      {hasMore &&
-        !loading &&
-        !error &&
-        typeof IntersectionObserver === "undefined" && (
-          <Button onClick={loadMore}>加载更多</Button>
-        )}
     </>
   );
+}
+
+function useNearEnd(
+  grid: React.RefObject<HTMLDivElement | null>,
+  count: number,
+  enabled: boolean,
+  loadMore: () => void,
+) {
+  useEffect(() => {
+    const element = grid.current;
+    if (!element || !count || !enabled) return;
+    let frame: number | null = null;
+    const check = () => {
+      frame = null;
+      const cards = element.children;
+      let rowTop = cards[cards.length - 1].getBoundingClientRect().top;
+      for (let i = cards.length - 2; i >= 0; i--) {
+        const top = cards[i].getBoundingClientRect().top;
+        if (top < rowTop - 1) {
+          rowTop = top;
+          break;
+        }
+      }
+      if (rowTop < window.innerHeight) loadMore();
+    };
+    const schedule = () => {
+      if (frame === null) frame = requestAnimationFrame(check);
+    };
+    const observer =
+      typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(schedule);
+    observer?.observe(element);
+    window.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule);
+    schedule();
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+      if (frame !== null) cancelAnimationFrame(frame);
+    };
+  }, [grid, count, enabled, loadMore]);
 }

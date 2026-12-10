@@ -115,90 +115,107 @@ export default function Detail() {
       <LoadState {...load}>
         {m && (
           <>
-            <Descriptions
-              column={{ xs: 1, sm: 2, lg: 3 }}
-              items={[
-                {
-                  key: "author",
-                  label: "作者",
-                  children: (
-                    <Link
-                      to={queryUrl("/profile", { UserId: m.CreatorUserId })}
-                    >
-                      {m.CreatorEntity?.NickName || m.CreatorNickName || "未知"}
-                    </Link>
-                  ),
-                },
-                { key: "count", label: "下载", children: m.DownloadCount || 0 },
-                { key: "time", label: "创建时间", children: m.CreatedAt },
-                {
-                  key: "rate",
-                  label: "平均评分",
-                  children: <Rate disabled allowHalf value={m.AVGPoint || 0} />,
-                },
-              ]}
-              bordered
-            />
-            <Space wrap>
-              {(m.ModTypeEntities || []).map((t: Item, i: number) => (
-                <Tag key={i}>{t.Types?.TypeName || t.TypeName}</Tag>
-              ))}
-            </Space>
-            {safeUrl(m.PicUrl) && (
-              <Image
-                src={safeUrl(m.PicUrl)}
-                alt={m.Name}
-                height={240}
-                referrerPolicy="no-referrer"
-              />
-            )}
-            {safeUrl(m.VideoUrl) && (
-              <Typography.Link
-                href={safeUrl(m.VideoUrl)}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                观看介绍视频
-              </Typography.Link>
-            )}
-            <Space wrap>
-              <Button
-                type="primary"
-                loading={task.busy}
-                onClick={() => {
-                  if (!session) {
-                    nav("/");
-                    return;
-                  }
-                  task.run(
-                    async () => {
-                      await post(
-                        m.IsMySubscribe
-                          ? "/User/UserUnsubscribeMod"
-                          : "/User/ModSubscribe",
-                        { ModId: id },
-                      );
-                      load.reload();
+            <section className="detail-hero" aria-label="Mod 概览">
+              {safeUrl(m.PicUrl) && (
+                <Image
+                  src={safeUrl(m.PicUrl)}
+                  alt={m.Name}
+                  width="100%"
+                  classNames={{
+                    root: "detail-cover",
+                    image: "detail-cover-image",
+                  }}
+                  referrerPolicy="no-referrer"
+                />
+              )}
+              <div className="detail-overview">
+                <Descriptions
+                  column={{ xs: 1, sm: 2, lg: 4 }}
+                  items={[
+                    {
+                      key: "author",
+                      label: "作者",
+                      children: (
+                        <Link
+                          to={queryUrl("/profile", { UserId: m.CreatorUserId })}
+                        >
+                          {m.CreatorEntity?.NickName ||
+                            m.CreatorNickName ||
+                            "未知"}
+                        </Link>
+                      ),
                     },
-                    m.IsMySubscribe ? "已取消订阅" : "订阅成功",
-                  );
-                }}
-              >
-                {m.IsMySubscribe ? "取消订阅" : "订阅"}
-              </Button>
-              <Button
-                onClick={() => {
-                  if (!session) {
-                    nav("/");
-                    return;
-                  }
-                  setRating(point.data?.Point || 0);
-                  setRatingOpen(true);
-                }}
-              >
-                评分
-              </Button>
-            </Space>
+                    {
+                      key: "count",
+                      label: "下载",
+                      children: m.DownloadCount || 0,
+                    },
+                    { key: "time", label: "创建时间", children: m.CreatedAt },
+                    {
+                      key: "rate",
+                      label: "平均评分",
+                      children: (
+                        <Rate disabled allowHalf value={m.AVGPoint || 0} />
+                      ),
+                    },
+                  ]}
+                />
+                <div className="detail-overview-footer">
+                  <Space wrap size={[8, 8]} className="detail-tags">
+                    {(m.ModTypeEntities || []).map((t: Item, i: number) => (
+                      <Tag key={i}>{t.Types?.TypeName || t.TypeName}</Tag>
+                    ))}
+                  </Space>
+                  <Space wrap className="detail-actions">
+                    {safeUrl(m.VideoUrl) && (
+                      <Typography.Link
+                        href={safeUrl(m.VideoUrl)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        观看介绍视频
+                      </Typography.Link>
+                    )}
+                    <Button
+                      type="primary"
+                      loading={task.busy}
+                      onClick={() => {
+                        if (!session) {
+                          nav("/");
+                          return;
+                        }
+                        task.run(
+                          async () => {
+                            await post(
+                              m.IsMySubscribe
+                                ? "/User/UserUnsubscribeMod"
+                                : "/User/ModSubscribe",
+                              { ModId: id },
+                            );
+                            load.reload();
+                          },
+                          m.IsMySubscribe ? "已取消订阅" : "订阅成功",
+                        );
+                      }}
+                    >
+                      {m.IsMySubscribe ? "取消订阅" : "订阅"}
+                    </Button>
+                    <Button
+                      onClick={() => {
+                        if (!session) {
+                          nav("/");
+                          return;
+                        }
+                        setRating(point.data?.Point || 0);
+                        setRatingOpen(true);
+                      }}
+                    >
+                      评分
+                    </Button>
+                  </Space>
+                </div>
+              </div>
+            </section>
             <Typography.Title level={4}>Mod 描述</Typography.Title>
             <RichText text={m.Description} />
             {!!m.ModDependenceEntities?.length && (
@@ -281,7 +298,7 @@ export default function Detail() {
                   ),
                 },
               ]}
-              pagination={{ pageSize: 10 }}
+              pagination={false}
             />
           </>
         )}

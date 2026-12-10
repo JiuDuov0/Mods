@@ -94,6 +94,116 @@ test("滚动加载、重试及筛选重置", async ({ page }) => {
   expect(calls.at(-1)?.Skip).toBe(0);
 });
 
+for (const width of [390, 1440]) {
+  test(`${width}px 剩余不足两行时才加载，且不会重复请求`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 350 });
+    const calls: number[] = [];
+    let release: (() => void) | undefined;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await setup(page, async ({ Skip }) => {
+      calls.push(Skip);
+      if (Skip === 12) {
+        await pending;
+        return { data: mods(12, 1) };
+      }
+      return {
+        data: mods(0, 12).map((mod, index) => ({
+          ...mod,
+          Name: index % 4 === 0 ? mod.Name + "长标题".repeat(16) : mod.Name,
+        })),
+      };
+    });
+    await page.goto("/#/home");
+    await expect(page.locator(".mod-card")).toHaveCount(12);
+    const target = await page.locator(".mod-card").evaluateAll((cards) => {
+      const rows = [
+        ...new Set(
+          cards.map((card) =>
+            Math.round(card.getBoundingClientRect().top + window.scrollY),
+          ),
+        ),
+      ];
+      if (rows.length < 3) throw new Error("测试需要至少三行卡片");
+      return rows.at(-2)!;
+    });
+    await page.evaluate(
+      (top) => window.scrollTo(0, top - window.innerHeight - 80),
+      target,
+    );
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    expect(calls).toEqual([0]);
+    await page.evaluate(
+      (top) => window.scrollTo(0, top - window.innerHeight + 20),
+      target,
+    );
+    await expect.poll(() => calls).toEqual([0, 12]);
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event("scroll"));
+      window.dispatchEvent(new Event("resize"));
+    });
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    expect(calls).toEqual([0, 12]);
+    release?.();
+    await expect(
+      page.getByRole("link", { name: "Mod 12", exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("已加载全部 Mod")).toBeVisible();
+    expect(calls).toEqual([0, 12]);
+  });
+}
+
+test("视口变大后重新计算两行阈值", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 350 });
+  const calls: number[] = [];
+  await setup(page, async ({ Skip }) => {
+    calls.push(Skip);
+    return { data: Skip === 0 ? mods(0, 12) : mods(12, 1) };
+  });
+  await page.goto("/#/home");
+  await expect(page.locator(".mod-card")).toHaveCount(12);
+  const target = await page
+    .locator(".mod-card")
+    .nth(10)
+    .evaluate((card) => card.getBoundingClientRect().top + window.scrollY);
+  await page.evaluate(
+    (top) => window.scrollTo(0, top - window.innerHeight - 100),
+    target,
+  );
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  );
+  expect(calls).toEqual([0]);
+  await page.setViewportSize({ width: 390, height: 550 });
+  await expect.poll(() => calls).toEqual([0, 12]);
+});
+
+test("首屏不足两行时自动填充", async ({ page }) => {
+  await page.setViewportSize({ width: 4000, height: 900 });
+  const calls: number[] = [];
+  await setup(page, async ({ Skip }) => {
+    calls.push(Skip);
+    return { data: Skip === 0 ? mods(0, 12) : mods(12, 1) };
+  });
+  await page.goto("/#/home");
+  await expect.poll(() => calls).toEqual([0, 12]);
+  await expect(page.getByText("已加载全部 Mod")).toBeVisible();
+});
+
 test("旧筛选请求的响应不会覆盖新结果", async ({ page }) => {
   let release: (() => void) | undefined;
   let markStarted: (() => void) | undefined;
@@ -151,6 +261,60 @@ test("窄屏菜单、主题和筛选可用", async ({ page }) => {
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(321);
+});
+
+test("封面及占位图可进入详情，标签间保留间距", async ({ page }) => {
+  await setup(page, async () => ({
+    data: [
+      {
+        ModId: "m1",
+        Name: "有封面",
+        PicUrl: "http://127.0.0.1:4173/mock-cover.png",
+        ModTypeEntities: [
+          { TypesId: "t1", TypeName: "工具" },
+          { TypesId: "t2", TypeName: "视觉" },
+        ],
+      },
+      { ModId: "m2", Name: "无封面" },
+      {
+        ModId: "m3",
+        Name: "封面失效",
+        PicUrl: "http://127.0.0.1:4173/broken-cover.png",
+      },
+    ],
+  }));
+  await page.route("**/mock-cover.png", (route) =>
+    route.fulfill({
+      contentType: "image/png",
+      body: Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==",
+        "base64",
+      ),
+    }),
+  );
+  await page.route("**/broken-cover.png", (route) =>
+    route.fulfill({ status: 404 }),
+  );
+  await page.goto("/#/home");
+  const tags = page.locator(".mod-card").first().locator(".ant-tag");
+  await expect(tags).toHaveCount(2);
+  const first = await tags.nth(0).boundingBox();
+  const second = await tags.nth(1).boundingBox();
+  expect(second!.x - (first!.x + first!.width)).toBeGreaterThanOrEqual(12);
+  for (const [name, id] of [
+    ["有封面", "m1"],
+    ["无封面", "m2"],
+    ["封面失效", "m3"],
+  ]) {
+    const cover = page.getByRole("link", { name: `查看 ${name} 的详情` });
+    if (id === "m3") await expect(cover.locator("img")).toBeHidden();
+    if (id === "m2") {
+      await cover.focus();
+      await page.keyboard.press("Enter");
+    } else await cover.click();
+    await expect(page).toHaveURL(new RegExp(`#/modDetail\\?ModId=${id}$`));
+    await page.goto("/#/home");
+  }
 });
 
 for (const width of [
@@ -217,6 +381,7 @@ for (const width of [
       };
       return {
         scrollWidth: document.documentElement.scrollWidth,
+        main: rect(document.querySelector("main")!),
         filter: rect(filter),
         results: rect(results),
         cards: cards.map((card) => ({
@@ -242,6 +407,9 @@ for (const width of [
       };
     });
     expect(layout.scrollWidth).toBeLessThanOrEqual(width + 1);
+    expect(layout.main.x).toBe(0);
+    const mainPadding = width < 768 ? 12 : 24;
+    expect(layout.filter.x).toBeLessThanOrEqual(mainPadding + 25);
     if (width >= 1080) {
       expect(layout.filter.width).toBeGreaterThanOrEqual(280);
       expect(
@@ -261,7 +429,7 @@ for (const width of [
       expect(card.button.width).toBeCloseTo(card.content.width, 0);
       expect(card.button.height).toBeGreaterThanOrEqual(44);
       expect(card.buttonBackground).toBe("rgba(0, 0, 0, 0)");
-      expect(card.borderWidth).toBe("0px");
+      expect(card.borderWidth).toBe("1px");
       expect(card.shadow).not.toBe("none");
       expect(card.overflow).toBe(false);
     }
@@ -298,7 +466,7 @@ for (const mode of ["light", "dark"]) {
       ],
     }));
     await page.goto("/#/home");
-    const title = page.getByRole("link", { name: "测试标题" });
+    const title = page.getByRole("link", { name: "测试标题", exact: true });
     await expect(title).toBeVisible();
     const styles = await page.locator(".mod-card").evaluate((card) => {
       const title = card.querySelector<HTMLElement>(".mod-card-title")!;
@@ -310,6 +478,11 @@ for (const mode of ["light", "dark"]) {
       const author = card.querySelector<HTMLElement>(".mod-card-author")!;
       return {
         titleColor: getComputedStyle(title).color,
+        cardBackground: getComputedStyle(card).backgroundColor,
+        parentBackground: getComputedStyle(
+          card.closest(".ant-card")!.parentElement!.closest(".ant-card")!,
+        ).backgroundColor,
+        borderColor: getComputedStyle(card).borderColor,
         titleSize: parseFloat(getComputedStyle(title).fontSize),
         metaSize: parseFloat(getComputedStyle(download).fontSize),
         positions: [tags, rating, download, author].map(
@@ -318,6 +491,8 @@ for (const mode of ["light", "dark"]) {
       };
     });
     expect(styles.titleColor).not.toBe("rgb(22, 119, 255)");
+    expect(styles.cardBackground).not.toBe(styles.parentBackground);
+    expect(styles.borderColor).not.toBe("rgba(0, 0, 0, 0)");
     expect(styles.titleSize).toBeGreaterThan(styles.metaSize);
     expect(styles.positions).toEqual(
       [...styles.positions].sort((a, b) => a - b),

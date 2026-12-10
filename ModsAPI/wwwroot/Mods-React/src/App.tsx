@@ -181,7 +181,7 @@ function Shell({
       </Drawer>
       <Layout.Content>
         <Row justify="center">
-          <Col xs={24} lg={22} xxl={20}>
+          <Col xs={24}>
             <Suspense
               fallback={
                 <Spin tip="正在加载页面">
